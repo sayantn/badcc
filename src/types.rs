@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::fmt::{self, Debug, Display, Formatter};
+use std::fmt::{self, Debug, Display, Formatter, Write};
 use std::marker::PhantomData;
-use std::ops::Index;
-use std::slice;
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Index};
+use std::{mem, slice};
 
 use fxhash::FxBuildHasher;
 use indexmap::IndexSet;
@@ -364,6 +364,39 @@ impl PpTokenKind {
     }
 }
 
+impl Display for PpTokenKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Ident(ident) => f.write_str(ident.as_str()),
+            Self::Number(number) => f.write_str(number.as_str()),
+            Self::Punct(punct) => f.write_str(punct.as_str()),
+            Self::Pound => f.write_char('#'),
+            Self::DoublePound => f.write_str("##"),
+            Self::Quoted(kind, data) => {
+                if kind.is_wide() {
+                    f.write_str("L")?;
+                }
+                let term = kind.terminator() as char;
+                f.write_char(term)?;
+                for chunk in data.as_bytes().utf8_chunks() {
+                    f.write_str(chunk.valid())?;
+                    if !chunk.invalid().is_empty() {
+                        f.write_char('\u{FFFD}')?;
+                    }
+                }
+                f.write_char(term)
+            }
+            Self::Misc(b) => {
+                if b.is_ascii_graphic() {
+                    f.write_char(b as char)
+                } else {
+                    write!(f, "{}", b.escape_ascii())
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Hideset(usize);
 
@@ -493,16 +526,49 @@ impl HidesetTable {
     }
 }
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Whitespace {
-    None,
-    Space,
-    Newline,
+    None = 0,
+    Space = 1,
+    Newline = 3,
 }
 
 impl Whitespace {
     pub fn is_space(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub fn take(&mut self) -> Whitespace {
+        mem::replace(self, Whitespace::None)
+    }
+}
+
+impl BitOr for Whitespace {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        unsafe { mem::transmute(self as u8 | rhs as u8) }
+    }
+}
+
+impl BitOrAssign for Whitespace {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
+    }
+}
+
+impl BitAnd for Whitespace {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        unsafe { mem::transmute(self as u8 & rhs as u8) }
+    }
+}
+
+impl BitAndAssign for Whitespace {
+    fn bitand_assign(&mut self, rhs: Self) {
+        *self = *self & rhs;
     }
 }
 
@@ -512,4 +578,10 @@ pub struct PpToken {
     pub whitespace: Whitespace,
     pub hideset: Hideset,
     pub span: Span,
+}
+
+impl Display for PpToken {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.kind, f)
+    }
 }

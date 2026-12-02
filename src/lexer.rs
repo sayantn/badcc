@@ -21,7 +21,7 @@ fn trigraph(byte: u8) -> Option<u8> {
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Lexer {
     bytes: &'static [u8],
 
@@ -178,10 +178,19 @@ impl Lexer {
     }
 
     pub fn next_token(&mut self) -> Option<PpToken> {
+        let whitespace = self.skip_whitespace();
+        self.lex(whitespace)
+    }
+
+    pub fn next_on_line(&mut self) -> Option<PpToken> {
+        let whitespace = self.skip_horizontal_whitespace()?;
+        self.lex(whitespace)
+    }
+
+    fn lex(&mut self, whitespace: Whitespace) -> Option<PpToken> {
         use PpTokenKind::{DoublePound, Misc, Pound};
         use Punct::*;
 
-        let whitespace = self.skip_whitespace();
         let (first, start, end, skipped) = self.read_at(self.offset)?;
 
         self.offset = end;
@@ -367,9 +376,7 @@ impl Lexer {
                 }
                 b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
                     self.advance(end, skipped);
-                    if ws == Whitespace::None {
-                        ws = Whitespace::Space;
-                    }
+                    ws |= Whitespace::Space;
                 }
                 b'/' if let Some((b'*', _, end, skipped2)) = self.read_at(end) => {
                     self.start_offset = start;
@@ -377,15 +384,45 @@ impl Lexer {
                     self.advance(end, skipped + skipped2);
 
                     self.block_comment();
-                    if ws == Whitespace::None {
-                        ws = Whitespace::Space;
-                    }
+                    ws |= Whitespace::Space;
                 }
                 _ => break,
             }
         }
 
         ws
+    }
+
+    fn skip_horizontal_whitespace(&mut self) -> Option<Whitespace> {
+        if self.at_bol {
+            return None;
+        }
+
+        let mut ws = Whitespace::None;
+        while let Some((b, start, end, skipped)) = self.read_at(self.offset) {
+            match b {
+                b'\n' => {
+                    self.advance(end, skipped + 1);
+                    self.at_bol = true;
+                    return None; // end of logical line
+                }
+                b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
+                    self.advance(end, skipped);
+                    ws = Whitespace::Space;
+                }
+                b'/' if let Some((b'*', _, end, skipped2)) = self.read_at(end) => {
+                    self.start_offset = start;
+                    self.start_line = self.line + skipped;
+                    self.advance(end, skipped + skipped2);
+
+                    self.block_comment();
+                    ws = Whitespace::Space;
+                }
+                _ => return Some(ws),
+            }
+        }
+
+        None // EOF
     }
 
     fn block_comment(&mut self) {

@@ -25,9 +25,11 @@
 )]
 
 mod lexer;
+mod preprocessor;
 mod span;
 mod types;
 
 pub use lexer::*;
+pub use preprocessor::*;
 pub use span::*;
 pub use types::*;

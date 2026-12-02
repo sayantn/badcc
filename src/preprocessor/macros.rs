@@ -1,0 +1,676 @@
+use std::cell::RefCell;
+use std::ops::Index;
+use std::{iter, mem, slice};
+
+use hashbrown::HashMap;
+
+use crate::{
+    Expansion, Hideset, HidesetTable, Ident, PpNumber, PpToken, PpTokenKind, PpTokenKind::*,
+    Punct::*, QuotedData, QuotedKind, Span, Whitespace,
+};
+
+#[derive(Debug, Clone, Copy)]
+struct MacroParam {
+    idx: usize,
+    whitespace: Whitespace,
+    span: Span,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MacroToken {
+    Token(PpToken),      // literal token
+    Param(MacroParam),     // normal parameter (needs pre-expansion)
+    RawParam(MacroParam),  // parameter adjacent to `##` (unexpanded)
+    Stringify(MacroParam), // `#param`
+    Paste(Span),         // `##`
+}
+
+impl MacroToken {
+    fn whitespace(self) -> Whitespace {
+        match self {
+            Self::Token(tok) => tok.whitespace,
+            Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg) => arg.whitespace,
+            Self::Paste(_) => unreachable!(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Macro {
+    num_params: Option<usize>,
+    body: Box<[MacroToken]>,
+    span: Span,
+}
+
+fn parse_macro_params(
+    stream: &mut impl Iterator<Item = PpToken>,
+    lparen_span: Span,
+) -> Box<[Ident]> {
+    let Some(mut token) = stream.next() else {
+        lparen_span.emit_fatal("unterminated macro parameter list")
+    };
+
+    if token.kind == Punct(RParen) {
+        return Box::default();
+    }
+
+    let mut params = Vec::new();
+    loop {
+        let Ident(param) = token.kind else {
+            token
+                .span
+                .emit_fatal(&format!("expected parameter name, found `{token}`"))
+        };
+
+        if params.contains(&param) {
+            token
+                .span
+                .emit_fatal(&format!("duplicate macro parameter `{param}`"))
+        }
+        params.push(param);
+
+        let Some(sep) = stream.next() else {
+            lparen_span.emit_fatal("unterminated macro parameter list")
+        };
+
+        match sep.kind {
+            Punct(RParen) => return params.into_boxed_slice(),
+            Punct(Comma) => {
+                token = stream
+                    .next()
+                    .unwrap_or_else(|| sep.span.emit_fatal("expected parameter name after `,`"));
+            }
+            _ => sep
+                .span
+                .emit_fatal(&format!("expected `,` or `)`, found `{sep}`")),
+        }
+    }
+}
+
+fn parse_macro_body(
+    stream: &mut impl Iterator<Item = PpToken>,
+    params: Option<&[Ident]>,
+) -> Box<[MacroToken]> {
+    let param_idx = |token: PpToken| {
+        let Ident(ident) = token.kind else {
+            return None;
+        };
+        params?.iter().position(|&p| p == ident)
+    };
+
+    let mut body = Vec::new();
+
+    while let Some(token) = stream.next() {
+        match token.kind {
+            Pound if params.is_some() => {
+                if let Some(next) = stream.next()
+                    && let Some(idx) = param_idx(next)
+                {
+                    body.push(MacroToken::Stringify(MacroParam {
+                        idx,
+                        whitespace: token.whitespace,
+                        span: token.span,
+                    }));
+                } else {
+                    token
+                        .span
+                        .emit_fatal("`#` is not followed by a macro parameter")
+                }
+            }
+            DoublePound => match body.last_mut() {
+                None => token
+                    .span
+                    .emit_fatal("`##` cannot appear at either end of a macro expansion"),
+                Some(MacroToken::Paste(_)) => {}
+                Some(last) => {
+                    if let MacroToken::Param(arg) = *last {
+                        *last = MacroToken::RawParam(arg);
+                    }
+                    body.push(MacroToken::Paste(token.span));
+                }
+            },
+            _ if let Some(idx) = param_idx(token) => {
+                let arg = MacroParam {
+                    idx,
+                    whitespace: token.whitespace,
+                    span: token.span,
+                };
+                if matches!(body.last(), Some(MacroToken::Paste(_))) {
+                    body.push(MacroToken::RawParam(arg));
+                } else {
+                    body.push(MacroToken::Param(arg));
+                }
+            }
+            _ => body.push(MacroToken::Token(token)),
+        }
+    }
+
+    if let Some(&MacroToken::Paste(span)) = body.last() {
+        span.emit_fatal("`##` cannot appear at either end of a macro expansion")
+    }
+
+    body.into_boxed_slice()
+}
+
+fn parse_args(
+    iter: &mut impl Iterator<Item = PpToken>,
+    span: Span,
+) -> (Vec<Vec<PpToken>>, Hideset) {
+    let mut parens_depth = 0;
+
+    let mut args = Vec::new();
+    let mut current_arg = Vec::new();
+
+    loop {
+        let Some(mut token) = iter.next() else {
+            span.emit_fatal("unterminated macro invocation")
+        };
+
+        match token.kind {
+            Punct(LParen) => parens_depth += 1,
+            Punct(RParen) => {
+                if parens_depth > 0 {
+                    parens_depth -= 1;
+                } else {
+                    args.push(current_arg);
+                    return (args, token.hideset);
+                }
+            }
+            Punct(Comma) if parens_depth == 0 => {
+                args.push(mem::take(&mut current_arg));
+                continue;
+            }
+            _ => {}
+        }
+
+        token.whitespace &= Whitespace::Space;
+        current_arg.push(token);
+    }
+}
+
+fn check_arity(name: Ident, span: Span, expected: usize, got: usize) {
+    if got < expected {
+        span.emit_fatal(&format!(
+            "macro `{name}` requires {expected} arguments, but only {got} given"
+        ))
+    } else if got > expected {
+        span.emit_fatal(&format!(
+            "macro `{name}` passed {got} arguments, but takes just {expected}"
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct TokenSource<I: Iterator<Item = PpToken>> {
+    stack: Vec<PpToken>,
+    peeked: Option<PpToken>,
+    pending_ws: Whitespace,
+    inner: I,
+}
+
+impl<I: Iterator<Item = PpToken>> TokenSource<I> {
+    pub(super) fn new(inner: I) -> Self {
+        Self {
+            stack: Vec::new(),
+            peeked: None,
+            pending_ws: Whitespace::None,
+            inner,
+        }
+    }
+
+    fn peek(&mut self) -> Option<PpToken> {
+        if let Some(&tok) = self.stack.last() {
+            return Some(tok);
+        }
+        if self.peeked.is_none() {
+            self.peeked = self.inner.next();
+        }
+        self.peeked
+    }
+
+    pub(super) fn pop_macro_token(&mut self) -> Option<PpToken> {
+        self.stack.pop()
+    }
+
+    /// Only call after `pop_macro_token()` returned `None` and a raw token was consumed
+    /// (so `stack` is empty and `peeked` is `None`).
+    pub(super) fn inner_mut(&mut self) -> &mut I {
+        debug_assert!(self.stack.is_empty() && self.peeked.is_none());
+        &mut self.inner
+    }
+}
+
+impl<I: Iterator<Item = PpToken>> Iterator for TokenSource<I> {
+    type Item = PpToken;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.stack
+            .pop()
+            .or_else(|| self.peeked.take())
+            .or_else(|| self.inner.next())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct MacroExpansionCtx {
+    pub(super) macros: HashMap<Ident, Macro>,
+    hidesets: RefCell<HidesetTable>,
+}
+
+impl Macro {
+    pub(super) fn parse(stream: &mut impl Iterator<Item = PpToken>, span: Span) -> Self {
+        let Some(next_token) = stream.next() else {
+            return Macro {
+                num_params: None,
+                body: Box::default(),
+                span,
+            };
+        };
+
+        if next_token.kind == Punct(LParen) && !next_token.whitespace.is_space() {
+            let params = parse_macro_params(stream, next_token.span);
+            let body = parse_macro_body(stream, Some(&params));
+
+            return Macro {
+                num_params: Some(params.len()),
+                body,
+                span,
+            };
+        }
+
+        if !next_token.whitespace.is_space() {
+            span.emit_warn("missing whitespace after the macro name");
+        }
+
+        let body = parse_macro_body(&mut iter::once(next_token).chain(stream), None);
+
+        Macro {
+            num_params: None,
+            body,
+            span,
+        }
+    }
+}
+
+impl MacroExpansionCtx {
+    pub(super) fn new() -> Self {
+        Self {
+            macros: HashMap::new(),
+            hidesets: RefCell::new(HidesetTable::new()),
+        }
+    }
+
+    fn expand(
+        &self,
+        macro_: &Macro,
+        name: Ident,
+        call_tok: PpToken,
+        rparen_hs: Option<Hideset>,
+        raw_args: &[Vec<PpToken>],
+        out: &mut Vec<PpToken>,
+    ) {
+        debug_assert!(out.is_empty());
+
+        if macro_.body.is_empty() {
+            return;
+        }
+
+        let exp_frame = call_tok.span.enter_macro(name);
+        let mut expanded_args = vec![None; raw_args.len()];
+
+        let mut i = 0;
+        let mut pending_ws = Whitespace::None;
+
+        while i < macro_.body.len() {
+            let chain_start = out.len();
+            let first_op = macro_.body[i];
+            let first_ws = first_op.whitespace() | pending_ws.take();
+            i += 1;
+
+            self.push_operand(first_op, exp_frame, raw_args, &mut expanded_args, out);
+            if out.len() > chain_start {
+                out[chain_start].whitespace = first_ws;
+            }
+
+            while let Some(&MacroToken::Paste(paste_span)) = macro_.body.get(i) {
+                i += 1;
+
+                let rhs_op = macro_.body[i];
+                i += 1;
+
+                let rhs_start = out.len();
+                self.push_operand(rhs_op, exp_frame, raw_args, &mut expanded_args, out);
+
+                if out.len() == rhs_start {
+                    continue;
+                }
+
+                if rhs_start == chain_start {
+                    out[chain_start].whitespace = first_ws;
+                } else {
+                    let lhs = out[rhs_start - 1];
+                    let rhs = out[rhs_start];
+                    out[rhs_start - 1] = paste_tokens(lhs, rhs, paste_span.with_parent(exp_frame));
+                    out.remove(rhs_start);
+                }
+            }
+
+            if out.len() == chain_start {
+                pending_ws = first_ws & Whitespace::Space;
+            }
+        }
+
+        if out.is_empty() {
+            return;
+        }
+
+        out[0].whitespace = call_tok.whitespace;
+
+        let mut hidesets = self.hidesets.borrow_mut();
+
+        let base_hs = match rparen_hs {
+            Some(rhs) => hidesets.intersection(call_tok.hideset, rhs),
+            None => call_tok.hideset,
+        };
+        let hs_new = hidesets.insert(base_hs, name);
+
+        for tok in out.iter_mut() {
+            if matches!(tok.kind, Ident(_) | Punct(RParen)) {
+                tok.hideset = if rparen_hs.is_some() {
+                    hidesets.union(tok.hideset, hs_new)
+                } else {
+                    hs_new
+                };
+            }
+        }
+    }
+
+    fn push_operand(
+        &self,
+        op: MacroToken,
+        exp_frame: &'static Expansion,
+        raw_args: &[Vec<PpToken>],
+        expanded_args: &mut [Option<Vec<PpToken>>],
+        out: &mut Vec<PpToken>,
+    ) {
+        match op {
+            MacroToken::Token(mut token) => {
+                token.span = token.span.with_parent(exp_frame);
+                out.push(token);
+            }
+            MacroToken::RawParam(arg) => {
+                out.extend_from_slice(&raw_args[arg.idx]);
+            }
+            MacroToken::Param(arg) => {
+                let raw = &raw_args[arg.idx];
+                if !raw
+                    .iter()
+                    .any(|t| matches!(t.kind, Ident(id) if self.macros.contains_key(&id)))
+                {
+                    out.extend_from_slice(raw);
+                    return;
+                }
+                let expanded = expanded_args[arg.idx].get_or_insert_with(|| {
+                    let mut src = TokenSource::new(raw_args[arg.idx].iter().copied());
+                    let mut buf = Vec::new();
+                    self.expand_tokens(&mut src, &mut buf);
+                    buf
+                });
+                out.extend_from_slice(expanded);
+            }
+            MacroToken::Stringify(arg) => {
+                out.push(stringify_tokens(
+                    &raw_args[arg.idx],
+                    arg.span.with_parent(exp_frame),
+                ));
+            }
+            MacroToken::Paste(_) => unreachable!(),
+        }
+    }
+
+    /// Attempts to expand a single already-popped token.
+    /// Returns `None` if it expanded (pushing its replacement onto `source.stack`),
+    /// or `Some(token)` if it should be emitted as-is.
+    pub(super) fn try_expand_token(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        mut token: PpToken,
+        temp: &mut Vec<PpToken>,
+    ) -> Option<PpToken> {
+        token.whitespace |= source.pending_ws.take();
+
+        if let Ident(name) = token.kind
+            && let Some(macro_) = self.macros.get(&name)
+            && !self.hidesets.borrow().contains(token.hideset, name)
+        {
+            let (args, rparen_hs) = if let Some(num_params) = macro_.num_params {
+                let Some(lparen) = source.peek().filter(|t| t.kind == Punct(LParen)) else {
+                    return Some(token);
+                };
+                source.next(); // consume `(`
+
+                let (mut args, rparen_hs) = parse_args(source, lparen.span);
+                if num_params == 0 && args.len() == 1 && args[0].is_empty() {
+                    args.clear();
+                }
+                check_arity(name, token.span, num_params, args.len());
+
+                (args, Some(rparen_hs))
+            } else {
+                (Vec::new(), None)
+            };
+
+            self.expand(macro_, name, token, rparen_hs, &args, temp);
+
+            if temp.is_empty() {
+                source.pending_ws = token.whitespace & Whitespace::Space;
+            } else {
+                source.stack.extend(temp.drain(..).rev());
+            }
+            return None;
+        }
+
+        Some(token)
+    }
+
+    pub(super) fn expand_tokens(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        out: &mut Vec<PpToken>,
+    ) {
+        let mut temp = Vec::new();
+        while let Some(token) = source.next() {
+            if let Some(token) = self.try_expand_token(source, token, &mut temp) {
+                out.push(token);
+            }
+        }
+    }
+
+    pub(super) fn expand_if_tokens(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        out: &mut Vec<PpToken>,
+    ) {
+        let mut temp = Vec::new();
+        while let Some(token) = source.next() {
+            let Some(token) = self.try_expand_token(source, token, &mut temp) else {
+                continue;
+            };
+            if token.kind == Ident(Ident::DEFINED) {
+                out.push(self.eval_defined(source, token));
+            } else {
+                out.push(token);
+            }
+        }
+    }
+
+    fn eval_defined(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        defined_token: PpToken,
+    ) -> PpToken {
+        let Some(first) = source.next() else {
+            defined_token
+                .span
+                .emit_fatal("operator `defined` requires an identifier")
+        };
+
+        let ident = match first.kind {
+            Ident(ident) => ident,
+            Punct(LParen) => {
+                let Some(token) = source.next() else {
+                    first.span.emit_fatal("expected identifier after `(`")
+                };
+                let Ident(ident) = token.kind else {
+                    token
+                        .span
+                        .emit_fatal(&format!("expected identifier, found `{token}`"))
+                };
+                let Some(rparen) = source.next() else {
+                    first.span.emit_fatal("missing `)` after `defined`")
+                };
+                if rparen.kind != Punct(RParen) {
+                    rparen
+                        .span
+                        .emit_fatal(&format!("expected `)`, found `{rparen}`"))
+                }
+                ident
+            }
+            _ => first
+                .span
+                .emit_fatal(&format!("expected identifier or `(`, found `{first}`")),
+        };
+
+        let is_defined = self.macros.contains_key(&ident);
+
+        PpToken {
+            kind: Number(if is_defined {
+                PpNumber::ONE
+            } else {
+                PpNumber::ZERO
+            }),
+            whitespace: defined_token.whitespace,
+            hideset: Hideset::EMPTY,
+            span: defined_token.span,
+        }
+    }
+}
+
+fn stringify_tokens(tokens: &[PpToken], span: Span) -> PpToken {
+    let mut bytes = Vec::new();
+
+    let mut first = true;
+    for token in tokens {
+        if !first && token.whitespace.is_space() {
+            bytes.push(b' ');
+        }
+        first = false;
+
+        if let Quoted(kind, data) = token.kind {
+            bytes.extend_from_slice(kind.prefix());
+
+            let terminator = if kind.is_string() { b"\\\"" } else { &b"'"[..] };
+
+            bytes.extend_from_slice(terminator);
+            for &b in data.as_bytes() {
+                match b {
+                    b'\\' => bytes.extend_from_slice(b"\\\\"),
+                    b'"' => bytes.extend_from_slice(b"\\\""),
+                    _ => bytes.push(b),
+                }
+            }
+            bytes.extend_from_slice(terminator);
+        } else {
+            token.kind.write_bytes(&mut bytes);
+        }
+    }
+
+    PpToken {
+        kind: Quoted(QuotedKind::String, QuotedData::intern(&bytes)),
+        whitespace: Whitespace::None,
+        hideset: Hideset::EMPTY,
+        span,
+    }
+}
+
+fn paste_tokens(lhs: PpToken, rhs: PpToken, span: Span) -> PpToken {
+    let Some(kind) = concat_tokens(lhs.kind, rhs.kind) else {
+        span.emit_fatal(&format!(
+            "pasting `{lhs}` and `{rhs}` does not give a valid preprocessing token"
+        ))
+    };
+    PpToken {
+        kind,
+        whitespace: lhs.whitespace,
+        hideset: Hideset::EMPTY,
+        span,
+    }
+}
+
+fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
+    Some(match (lhs, rhs) {
+        (Ident(lhs), Ident(rhs)) => Ident(Ident::intern(&(lhs.as_str().to_owned() + rhs.as_str()))),
+        (Ident(lhs), Number(rhs)) => {
+            let rhs = rhs.as_str();
+            if !rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            Ident(Ident::intern(&(lhs.as_str().to_owned() + rhs)))
+        }
+        (Ident(lhs), Quoted(kind, rhs)) if lhs.as_str() == "L" && !kind.is_wide() => {
+            let kind = if kind.is_char() {
+                QuotedKind::WideChar
+            } else {
+                QuotedKind::WideString
+            };
+            Quoted(kind, rhs)
+        }
+        (Number(lhs), Ident(rhs)) => {
+            Number(PpNumber::intern(&(lhs.as_str().to_owned() + rhs.as_str())))
+        }
+        (Number(lhs), Number(rhs)) => {
+            Number(PpNumber::intern(&(lhs.as_str().to_owned() + rhs.as_str())))
+        }
+        (Number(lhs), Punct(rhs @ (Plus | Minus))) => {
+            let lhs = lhs.as_str();
+            if !lhs.ends_with(['e', 'E']) {
+                return None;
+            }
+            Number(PpNumber::intern(&(lhs.to_owned() + rhs.as_str())))
+        }
+        (Number(lhs), Punct(Dot)) => Number(PpNumber::intern(&(lhs.as_str().to_owned() + "."))),
+        (Punct(Dot), Number(rhs)) => {
+            let rhs = rhs.as_str();
+            if rhs.starts_with('.') {
+                return None;
+            }
+            Number(PpNumber::intern(&(".".to_owned() + rhs)))
+        }
+        (Punct(lhs), Punct(rhs)) => Punct(match (lhs, rhs) {
+            (Minus, Gt) => Arrow,
+            (Plus, Plus) => PlusPlus,
+            (Minus, Minus) => MinusMinus,
+            (Lt, Lt) => Shl,
+            (Gt, Gt) => Shr,
+            (Amp, Amp) => AmpAmp,
+            (Pipe, Pipe) => PipePipe,
+            (Eq, Eq) => EqEq,
+            (Bang, Eq) => BangEq,
+            (Lt, Eq) => Le,
+            (Gt, Eq) => Ge,
+            (Plus, Eq) => PlusEq,
+            (Minus, Eq) => MinusEq,
+            (Star, Eq) => StarEq,
+            (Slash, Eq) => SlashEq,
+            (Percent, Eq) => PercentEq,
+            (Lt, Le) | (Shl, Eq) => ShlEq,
+            (Gt, Ge) | (Shr, Eq) => ShrEq,
+            (Amp, Eq) => AmpEq,
+            (Caret, Eq) => CaretEq,
+            (Pipe, Eq) => PipeEq,
+            _ => return None,
+        }),
+        (Pound, Pound) => DoublePound,
+        _ => return None,
+    })
+}
