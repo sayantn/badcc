@@ -1,6 +1,6 @@
 use std::cell::RefCell;
+use std::iter;
 use std::ops::Index;
-use std::{iter, mem, slice};
 
 use hashbrown::HashMap;
 
@@ -18,11 +18,11 @@ struct MacroParam {
 
 #[derive(Debug, Clone, Copy)]
 enum MacroToken {
-    Token(PpToken),      // literal token
+    Token(PpToken),        // literal token
     Param(MacroParam),     // normal parameter (needs pre-expansion)
     RawParam(MacroParam),  // parameter adjacent to `##` (unexpanded)
     Stringify(MacroParam), // `#param`
-    Paste(Span),         // `##`
+    Paste(Span),           // `##`
 }
 
 impl MacroToken {
@@ -32,6 +32,53 @@ impl MacroToken {
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg) => arg.whitespace,
             Self::Paste(_) => unreachable!(),
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MacroArgs {
+    tokens: Vec<PpToken>,
+    offsets: Vec<usize>,
+}
+
+impl MacroArgs {
+    fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.offsets.clear();
+    }
+}
+
+impl Index<usize> for MacroArgs {
+    type Output = [PpToken];
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        &self.tokens[self.offsets[idx]..self.offsets[idx + 1]]
+    }
+}
+
+struct LazyFrame {
+    name: Ident,
+    call_site: Span,
+    frame: Option<Expansion>,
+}
+
+impl LazyFrame {
+    fn new(name: Ident, call_site: Span) -> Self {
+        Self {
+            name,
+            call_site,
+            frame: None,
+        }
+    }
+
+    fn get(&mut self) -> Expansion {
+        *self
+            .frame
+            .get_or_insert_with(|| self.call_site.enter_macro(self.name))
     }
 }
 
@@ -109,7 +156,7 @@ fn parse_macro_body(
                     body.push(MacroToken::Stringify(MacroParam {
                         idx,
                         whitespace: token.whitespace,
-                        span: token.span,
+                        span: token.span.merge(next.span),
                     }));
                 } else {
                     token
@@ -152,18 +199,16 @@ fn parse_macro_body(
     body.into_boxed_slice()
 }
 
-fn parse_args(
-    iter: &mut impl Iterator<Item = PpToken>,
-    span: Span,
-) -> (Vec<Vec<PpToken>>, Hideset) {
+fn parse_args(iter: &mut impl Iterator<Item = PpToken>, lparen_span: Span) -> (MacroArgs, PpToken) {
     let mut parens_depth = 0;
-
-    let mut args = Vec::new();
-    let mut current_arg = Vec::new();
+    let mut args = MacroArgs {
+        tokens: Vec::new(),
+        offsets: vec![0],
+    };
 
     loop {
         let Some(mut token) = iter.next() else {
-            span.emit_fatal("unterminated macro invocation")
+            lparen_span.emit_fatal("unterminated macro invocation")
         };
 
         match token.kind {
@@ -172,26 +217,31 @@ fn parse_args(
                 if parens_depth > 0 {
                     parens_depth -= 1;
                 } else {
-                    args.push(current_arg);
-                    return (args, token.hideset);
+                    args.offsets.push(args.tokens.len());
+                    return (args, token);
                 }
             }
             Punct(Comma) if parens_depth == 0 => {
-                args.push(mem::take(&mut current_arg));
+                args.offsets.push(args.tokens.len());
                 continue;
             }
             _ => {}
         }
 
         token.whitespace &= Whitespace::Space;
-        current_arg.push(token);
+        args.tokens.push(token);
     }
 }
 
 fn check_arity(name: Ident, span: Span, expected: usize, got: usize) {
+    let plural = if expected == 1 {
+        "argument"
+    } else {
+        "arguments"
+    };
     if got < expected {
         span.emit_fatal(&format!(
-            "macro `{name}` requires {expected} arguments, but only {got} given"
+            "macro `{name}` requires {expected} {plural}, but only {got} given"
         ))
     } else if got > expected {
         span.emit_fatal(&format!(
@@ -260,7 +310,7 @@ pub(super) struct MacroExpansionCtx {
 impl Macro {
     pub(super) fn parse(stream: &mut impl Iterator<Item = PpToken>, span: Span) -> Self {
         let Some(next_token) = stream.next() else {
-            return Macro {
+            return Self {
                 num_params: None,
                 body: Box::default(),
                 span,
@@ -271,7 +321,7 @@ impl Macro {
             let params = parse_macro_params(stream, next_token.span);
             let body = parse_macro_body(stream, Some(&params));
 
-            return Macro {
+            return Self {
                 num_params: Some(params.len()),
                 body,
                 span,
@@ -284,7 +334,7 @@ impl Macro {
 
         let body = parse_macro_body(&mut iter::once(next_token).chain(stream), None);
 
-        Macro {
+        Self {
             num_params: None,
             body,
             span,
@@ -300,13 +350,17 @@ impl MacroExpansionCtx {
         }
     }
 
+    fn is_hidden(&self, hs: Hideset, name: Ident) -> bool {
+        self.hidesets.borrow().contains(hs, name)
+    }
+
     fn expand(
         &self,
         macro_: &Macro,
         name: Ident,
         call_tok: PpToken,
         rparen_hs: Option<Hideset>,
-        raw_args: &[Vec<PpToken>],
+        raw_args: &MacroArgs,
         out: &mut Vec<PpToken>,
     ) {
         debug_assert!(out.is_empty());
@@ -315,7 +369,7 @@ impl MacroExpansionCtx {
             return;
         }
 
-        let exp_frame = call_tok.span.enter_macro(name);
+        let mut exp_frame = LazyFrame::new(name, call_tok.span);
         let mut expanded_args = vec![None; raw_args.len()];
 
         let mut i = 0;
@@ -327,7 +381,7 @@ impl MacroExpansionCtx {
             let first_ws = first_op.whitespace() | pending_ws.take();
             i += 1;
 
-            self.push_operand(first_op, exp_frame, raw_args, &mut expanded_args, out);
+            self.push_operand(first_op, &mut exp_frame, raw_args, &mut expanded_args, out);
             if out.len() > chain_start {
                 out[chain_start].whitespace = first_ws;
             }
@@ -339,7 +393,7 @@ impl MacroExpansionCtx {
                 i += 1;
 
                 let rhs_start = out.len();
-                self.push_operand(rhs_op, exp_frame, raw_args, &mut expanded_args, out);
+                self.push_operand(rhs_op, &mut exp_frame, raw_args, &mut expanded_args, out);
 
                 if out.len() == rhs_start {
                     continue;
@@ -350,7 +404,8 @@ impl MacroExpansionCtx {
                 } else {
                     let lhs = out[rhs_start - 1];
                     let rhs = out[rhs_start];
-                    out[rhs_start - 1] = paste_tokens(lhs, rhs, paste_span.with_parent(exp_frame));
+                    let span = paste_span.enter_paste(lhs.span, rhs.span, exp_frame.get());
+                    out[rhs_start - 1] = paste_tokens(lhs, rhs, span);
                     out.remove(rhs_start);
                 }
             }
@@ -388,14 +443,14 @@ impl MacroExpansionCtx {
     fn push_operand(
         &self,
         op: MacroToken,
-        exp_frame: &'static Expansion,
-        raw_args: &[Vec<PpToken>],
+        exp_frame: &mut LazyFrame,
+        raw_args: &MacroArgs,
         expanded_args: &mut [Option<Vec<PpToken>>],
         out: &mut Vec<PpToken>,
     ) {
         match op {
             MacroToken::Token(mut token) => {
-                token.span = token.span.with_parent(exp_frame);
+                token.span = token.span.with_parent(exp_frame.get());
                 out.push(token);
             }
             MacroToken::RawParam(arg) => {
@@ -403,15 +458,11 @@ impl MacroExpansionCtx {
             }
             MacroToken::Param(arg) => {
                 let raw = &raw_args[arg.idx];
-                if !raw
-                    .iter()
-                    .any(|t| matches!(t.kind, Ident(id) if self.macros.contains_key(&id)))
-                {
-                    out.extend_from_slice(raw);
+                if raw.is_empty() {
                     return;
                 }
                 let expanded = expanded_args[arg.idx].get_or_insert_with(|| {
-                    let mut src = TokenSource::new(raw_args[arg.idx].iter().copied());
+                    let mut src = TokenSource::new(raw.iter().copied());
                     let mut buf = Vec::new();
                     self.expand_tokens(&mut src, &mut buf);
                     buf
@@ -419,10 +470,14 @@ impl MacroExpansionCtx {
                 out.extend_from_slice(expanded);
             }
             MacroToken::Stringify(arg) => {
-                out.push(stringify_tokens(
-                    &raw_args[arg.idx],
-                    arg.span.with_parent(exp_frame),
-                ));
+                let raw = &raw_args[arg.idx];
+                let arg_span = match raw {
+                    [] => None,
+                    [only] => Some(only.span),
+                    [first, .., last] => Some(first.span.merge(last.span)),
+                };
+                let span = arg.span.enter_stringify(arg_span, exp_frame.get());
+                out.push(stringify_tokens(raw, span));
             }
             MacroToken::Paste(_) => unreachable!(),
         }
@@ -441,7 +496,7 @@ impl MacroExpansionCtx {
 
         if let Ident(name) = token.kind
             && let Some(macro_) = self.macros.get(&name)
-            && !self.hidesets.borrow().contains(token.hideset, name)
+            && !self.is_hidden(token.hideset, name)
         {
             let (args, rparen_hs) = if let Some(num_params) = macro_.num_params {
                 let Some(lparen) = source.peek().filter(|t| t.kind == Punct(LParen)) else {
@@ -449,15 +504,17 @@ impl MacroExpansionCtx {
                 };
                 source.next(); // consume `(`
 
-                let (mut args, rparen_hs) = parse_args(source, lparen.span);
+                let (mut args, rparen) = parse_args(source, lparen.span);
+                token.span = token.span.merge(rparen.span);
+
                 if num_params == 0 && args.len() == 1 && args[0].is_empty() {
                     args.clear();
                 }
                 check_arity(name, token.span, num_params, args.len());
 
-                (args, Some(rparen_hs))
+                (args, Some(rparen.hideset))
             } else {
-                (Vec::new(), None)
+                (MacroArgs::default(), None)
             };
 
             self.expand(macro_, name, token, rparen_hs, &args, temp);
@@ -515,8 +572,8 @@ impl MacroExpansionCtx {
                 .emit_fatal("operator `defined` requires an identifier")
         };
 
-        let ident = match first.kind {
-            Ident(ident) => ident,
+        let (ident, end_span) = match first.kind {
+            Ident(ident) => (ident, first.span),
             Punct(LParen) => {
                 let Some(token) = source.next() else {
                     first.span.emit_fatal("expected identifier after `(`")
@@ -534,7 +591,7 @@ impl MacroExpansionCtx {
                         .span
                         .emit_fatal(&format!("expected `)`, found `{rparen}`"))
                 }
-                ident
+                (ident, rparen.span)
             }
             _ => first
                 .span
@@ -551,7 +608,7 @@ impl MacroExpansionCtx {
             }),
             whitespace: defined_token.whitespace,
             hideset: Hideset::EMPTY,
-            span: defined_token.span,
+            span: defined_token.span.merge(end_span),
         }
     }
 }

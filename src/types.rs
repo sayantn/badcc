@@ -539,8 +539,8 @@ impl Whitespace {
         !matches!(self, Self::None)
     }
 
-    pub fn take(&mut self) -> Whitespace {
-        mem::replace(self, Whitespace::None)
+    pub fn take(&mut self) -> Self {
+        mem::replace(self, Self::None)
     }
 }
 

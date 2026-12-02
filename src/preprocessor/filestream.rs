@@ -1,11 +1,11 @@
 use std::iter::FusedIterator;
 
-use crate::{Lexer, PpToken};
+use crate::{Expansion, Lexer, PpToken, Span};
 
 #[derive(Debug)]
 pub(super) struct FileStream {
     root: Lexer,
-    includes: Vec<Lexer>,
+    includes: Vec<(Lexer, Expansion)>,
 }
 
 impl FileStream {
@@ -16,8 +16,8 @@ impl FileStream {
         }
     }
 
-    pub(super) fn push(&mut self, lexer: Lexer) {
-        self.includes.push(lexer);
+    pub(super) fn push(&mut self, lexer: Lexer, directive_span: Span) {
+        self.includes.push((lexer, directive_span.enter_include()));
     }
 
     pub(super) fn depth(&self) -> usize {
@@ -25,19 +25,23 @@ impl FileStream {
     }
 
     pub(super) fn current(&self) -> &Lexer {
-        self.includes.last().unwrap_or(&self.root)
+        self.includes.last().map_or(&self.root, |(lexer, _)| lexer)
     }
 
     pub(super) fn current_mut(&mut self) -> &mut Lexer {
-        self.includes.last_mut().unwrap_or(&mut self.root)
+        self.includes
+            .last_mut()
+            .map_or(&mut self.root, |(lexer, _)| lexer)
     }
 
     pub(super) fn next_on_line(&mut self) -> Option<PpToken> {
-        self.current_mut().next_on_line()
-    }
-
-    pub(super) fn on_line(&mut self) -> OnLineIter<'_> {
-        OnLineIter(self)
+        if let Some((lexer, expansion)) = self.includes.last_mut() {
+            let mut tok = lexer.next_on_line()?;
+            tok.span = tok.span.with_parent(*expansion);
+            Some(tok)
+        } else {
+            self.root.next_on_line()
+        }
     }
 
     pub(super) fn skip_line(&mut self) {
@@ -49,8 +53,9 @@ impl Iterator for FileStream {
     type Item = PpToken;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(lexer) = self.includes.last_mut() {
-            if let Some(tok) = lexer.next_token() {
+        while let Some((lexer, expansion)) = self.includes.last_mut() {
+            if let Some(mut tok) = lexer.next_token() {
+                tok.span = tok.span.with_parent(*expansion);
                 return Some(tok);
             }
             self.includes.pop();
@@ -60,16 +65,3 @@ impl Iterator for FileStream {
 }
 
 impl FusedIterator for FileStream {}
-
-#[derive(Debug)]
-pub(super) struct OnLineIter<'a>(&'a mut FileStream);
-
-impl Iterator for OnLineIter<'_> {
-    type Item = PpToken;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next_on_line()
-    }
-}
-
-impl FusedIterator for OnLineIter<'_> {}
