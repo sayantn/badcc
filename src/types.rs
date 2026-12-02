@@ -1,45 +1,66 @@
-use std::fmt::{Debug, Display};
-use std::sync::LazyLock;
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::fmt::{self, Debug, Display, Formatter};
+use std::marker::PhantomData;
+use std::ops::Index;
+use std::slice;
 
 use fxhash::FxBuildHasher;
 use indexmap::IndexSet;
-use parking_lot::RwLock;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Ident(usize);
+use crate::Span;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PpNumber(usize);
+type FxIndexSet<T> = IndexSet<T, FxBuildHasher>;
 
-static INTERNER: LazyLock<RwLock<IndexSet<&'static str, FxBuildHasher>>> =
-    LazyLock::new(|| RwLock::new(IndexSet::from_iter(PREINTERNED.iter().copied())));
-
-fn intern_string(s: &str) -> usize {
-    // fast path: check if already present
-    if let Some(idx) = INTERNER.read().get_index_of(s) {
-        return idx;
-    }
-
-    // obtain the exclusive lock
-    let mut interner = INTERNER.write();
-
-    // check again if present, possible in multithreaded scenarios
-    if let Some(idx) = interner.get_index_of(s) {
-        return idx;
-    }
-
-    let leaked = Box::leak(s.to_owned().into_boxed_str());
-    let (idx, _) = interner.insert_full(leaked);
-    idx
+struct Interner {
+    idents: FxIndexSet<&'static str>,
+    numbers: FxIndexSet<&'static str>,
+    quoted: FxIndexSet<&'static [u8]>,
 }
+
+impl Interner {
+    fn new() -> Self {
+        Self {
+            idents: FxIndexSet::from_iter(PREINTERNED_IDENTS.iter().copied()),
+            numbers: FxIndexSet::from_iter(PREINTERNED_NUMBERS.iter().copied()),
+            quoted: FxIndexSet::from_iter([b"".as_slice()]),
+        }
+    }
+
+    fn intern_str(set: &mut FxIndexSet<&'static str>, s: &str) -> usize {
+        if let Some(idx) = set.get_index_of(s) {
+            return idx;
+        }
+        let leaked = Box::leak(s.to_owned().into_boxed_str());
+        let (idx, _) = set.insert_full(leaked);
+        idx
+    }
+
+    fn intern_bytes(set: &mut FxIndexSet<&'static [u8]>, bytes: &[u8]) -> usize {
+        if let Some(idx) = set.get_index_of(bytes) {
+            return idx;
+        }
+        let leaked = Box::leak(bytes.to_owned().into_boxed_slice());
+        let (idx, _) = set.insert_full(leaked);
+        idx
+    }
+}
+
+thread_local! {
+    static INTERNER: RefCell<Interner> = RefCell::new(Interner::new());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ident(usize, PhantomData<*const ()>);
 
 impl Ident {
     pub fn intern(s: &str) -> Self {
-        Self(intern_string(s))
+        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_str(&mut i.idents, s));
+        Self(idx, PhantomData)
     }
 
     pub fn as_str(self) -> &'static str {
-        INTERNER.read()[self.0]
+        INTERNER.with_borrow(|i| i.idents[self.0])
     }
 
     pub fn is_keyword(self) -> bool {
@@ -49,101 +70,82 @@ impl Ident {
 }
 
 impl Debug for Ident {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 impl Display for Ident {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl PpNumber {
-    pub fn intern(s: &str) -> Self {
-        Self(intern_string(s))
-    }
-
-    pub fn as_str(self) -> &'static str {
-        INTERNER.read()[self.0]
-    }
-}
-
-impl Debug for PpNumber {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Display for PpNumber {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct QuotedData(usize);
+pub struct PpNumber(usize, PhantomData<*const ()>);
 
-static BYTE_INTERNER: LazyLock<RwLock<IndexSet<&'static [u8], FxBuildHasher>>> =
-    LazyLock::new(RwLock::default);
-
-fn intern_literal(s: &[u8]) -> usize {
-    // fast path: check if already present
-    if let Some(idx) = BYTE_INTERNER.read().get_index_of(s) {
-        return idx;
+impl PpNumber {
+    pub fn intern(s: &str) -> Self {
+        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_str(&mut i.numbers, s));
+        Self(idx, PhantomData)
     }
 
-    // obtain the exclusive lock
-    let mut interner = BYTE_INTERNER.write();
-
-    // check again if present, possible in multithreaded scenarios
-    if let Some(idx) = interner.get_index_of(s) {
-        return idx;
+    pub fn as_str(self) -> &'static str {
+        INTERNER.with_borrow(|i| i.numbers[self.0])
     }
-
-    let leaked = Box::leak(s.to_owned().into_boxed_slice());
-    let (idx, _) = interner.insert_full(leaked);
-    idx
 }
 
+impl Debug for PpNumber {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Display for PpNumber {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QuotedData(usize, PhantomData<*const ()>);
+
 impl QuotedData {
-    pub fn intern(s: &[u8]) -> Self {
-        Self(intern_literal(s))
+    pub const EMPTY: Self = Self(0, PhantomData);
+
+    pub fn intern(bytes: &[u8]) -> Self {
+        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_bytes(&mut i.quoted, bytes));
+        Self(idx, PhantomData)
     }
 
     pub fn as_bytes(self) -> &'static [u8] {
-        BYTE_INTERNER.read()[self.0]
+        INTERNER.with_borrow(|i| i.quoted[self.0])
     }
 }
 
 impl Debug for QuotedData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "b\"{}\"", self.as_bytes().escape_ascii())
     }
 }
 
 macro_rules! preintern {
-    ($($ty:ident { $($name:ident => $str:literal),* $(,)? })*) => {
-        const PREINTERNED: &[&str] = &[$($($str,)*)*];
-        preintern!(@groups 0usize, $($ty { $($name => $str),* })*);
-    };
-    (@groups $idx:expr,) => {};
-    (@groups $idx:expr, $ty:ident { $($name:ident => $str:literal),* } $($rest:tt)*) => {
+    ($($const_name:ident = $ty:ident { $($name:ident => $str:literal),* $(,)? })*) => {$(
+        const $const_name: &[&str] = &[$($str,)*];
+
         impl $ty {
-            preintern!(@consts $idx, $($name),*);
+            preintern!(@consts 0usize, $($name),*);
         }
-        preintern!(@groups $idx + [$($str),*].len(), $($rest)*);
-    };
+    )*};
     (@consts $idx:expr,) => {};
     (@consts $idx:expr, $head:ident $(, $tail:ident)*) => {
-        pub const $head: Self = Self($idx);
+        pub const $head: Self = Self($idx, PhantomData);
         preintern!(@consts $idx + 1, $($tail),*);
     };
 }
 
 preintern! {
-    Ident {
+    PREINTERNED_IDENTS = Ident {
         // --- C89 Keywords (indices 0..32) ---
         AUTO     => "auto",
         BREAK    => "break",
@@ -202,9 +204,312 @@ preintern! {
         MAIN     => "main",
     }
 
-    PpNumber {
+    PREINTERNED_NUMBERS = PpNumber {
     // --- Common Preprocessing Numbers ---
         ZERO  => "0",
         ONE   => "1",
     }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum QuotedKind {
+    Char,
+    WideChar,
+    String,
+    WideString,
+}
+
+impl QuotedKind {
+    pub fn is_string(self) -> bool {
+        matches!(self, Self::String | Self::WideString)
+    }
+
+    pub fn is_char(self) -> bool {
+        matches!(self, Self::Char | Self::WideChar)
+    }
+
+    pub fn is_wide(self) -> bool {
+        matches!(self, Self::WideChar | Self::WideString)
+    }
+
+    pub fn terminator(self) -> u8 {
+        if self.is_char() { b'\'' } else { b'"' }
+    }
+
+    pub fn prefix(self) -> &'static [u8] {
+        if self.is_wide() { b"L" } else { b"" }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::Char => "character",
+            Self::WideChar => "wide character",
+            Self::String => "string",
+            Self::WideString => "wide string",
+        }
+    }
+}
+
+macro_rules! define_punct {
+    ($($variant:ident => $str:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Punct {
+            $($variant,)*
+        }
+
+        impl Punct {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $str,)*
+                }
+            }
+        }
+    };
+}
+
+define_punct! {
+    // Delimiters
+    LParen    => "(",
+    RParen    => ")",
+    LBracket  => "[",
+    RBracket  => "]",
+    LBrace    => "{",
+    RBrace    => "}",
+
+    // Separators & member access
+    Dot       => ".",
+    Arrow     => "->",
+    Ellipsis  => "...",
+    Comma     => ",",
+    Colon     => ":",
+    Semicolon => ";",
+    Question  => "?",
+
+    // Arithmetic & bitwise
+    Plus      => "+",
+    Minus     => "-",
+    Star      => "*",
+    Slash     => "/",
+    Percent   => "%",
+    PlusPlus  => "++",
+    MinusMinus => "--",
+    Amp       => "&",
+    Pipe      => "|",
+    Caret     => "^",
+    Tilde     => "~",
+    Bang      => "!",
+    Shl       => "<<",
+    Shr       => ">>",
+
+    // Logical & relational
+    AmpAmp    => "&&",
+    PipePipe  => "||",
+    EqEq      => "==",
+    BangEq    => "!=",
+    Lt        => "<",
+    Gt        => ">",
+    Le        => "<=",
+    Ge        => ">=",
+
+    // Assignment
+    Eq        => "=",
+    PlusEq    => "+=",
+    MinusEq   => "-=",
+    StarEq    => "*=",
+    SlashEq   => "/=",
+    PercentEq => "%=",
+    ShlEq     => "<<=",
+    ShrEq     => ">>=",
+    AmpEq     => "&=",
+    CaretEq   => "^=",
+    PipeEq    => "|=",
+}
+
+impl Display for Punct {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PpTokenKind {
+    Ident(Ident),
+    Number(PpNumber),
+    Quoted(QuotedKind, QuotedData),
+    Punct(Punct),
+    Pound,
+    DoublePound,
+    Misc(u8),
+}
+
+impl PpTokenKind {
+    pub fn write_bytes(self, out: &mut Vec<u8>) {
+        let bytes = match &self {
+            Self::Ident(ident) => ident.as_str().as_bytes(),
+            Self::Number(number) => number.as_str().as_bytes(),
+            Self::Quoted(kind, data) => {
+                out.extend_from_slice(kind.prefix());
+                out.push(kind.terminator());
+                out.extend_from_slice(data.as_bytes());
+                out.push(kind.terminator());
+                return;
+            }
+            Self::Punct(punct) => punct.as_str().as_bytes(),
+            Self::Pound => b"#",
+            Self::DoublePound => b"##",
+            Self::Misc(byte) => slice::from_ref(byte),
+        };
+
+        out.extend_from_slice(bytes);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Hideset(usize);
+
+impl Hideset {
+    pub const EMPTY: Self = Self(0);
+
+    pub fn is_empty(self) -> bool {
+        self == Self::EMPTY
+    }
+}
+
+#[derive(Debug)]
+pub struct HidesetTable {
+    sets: IndexSet<Box<[Ident]>, FxBuildHasher>,
+    scratch: Vec<Ident>,
+}
+
+impl Default for HidesetTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Index<Hideset> for HidesetTable {
+    type Output = [Ident];
+
+    fn index(&self, index: Hideset) -> &Self::Output {
+        &self.sets[index.0]
+    }
+}
+
+impl HidesetTable {
+    pub fn new() -> Self {
+        let mut sets = IndexSet::default();
+        sets.insert(Box::from([]));
+        Self {
+            sets,
+            scratch: Vec::new(),
+        }
+    }
+
+    pub fn contains(&self, hs: Hideset, ident: Ident) -> bool {
+        self[hs].contains(&ident)
+    }
+
+    fn intern_scratch(&mut self) -> Hideset {
+        if let Some(idx) = self.sets.get_index_of(self.scratch.as_slice()) {
+            return Hideset(idx);
+        }
+        let (idx, _) = self.sets.insert_full(Box::from(self.scratch.as_slice()));
+        Hideset(idx)
+    }
+
+    pub fn insert(&mut self, hs: Hideset, ident: Ident) -> Hideset {
+        let slice = &self.sets[hs.0];
+        let Err(idx) = slice.binary_search(&ident) else {
+            return hs;
+        };
+
+        self.scratch.clear();
+        self.scratch.extend_from_slice(&slice[..idx]);
+        self.scratch.push(ident);
+        self.scratch.extend_from_slice(&slice[idx..]);
+        self.intern_scratch()
+    }
+
+    pub fn union(&mut self, a: Hideset, b: Hideset) -> Hideset {
+        if a.is_empty() || a == b {
+            return b;
+        }
+        if b.is_empty() {
+            return a;
+        }
+
+        let lhs = &self.sets[a.0];
+        let rhs = &self.sets[b.0];
+
+        self.scratch.clear();
+        let (mut i, mut j) = (0, 0);
+        while i < lhs.len() && j < rhs.len() {
+            match lhs[i].cmp(&rhs[j]) {
+                Ordering::Less => {
+                    self.scratch.push(lhs[i]);
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    self.scratch.push(rhs[j]);
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    self.scratch.push(lhs[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        self.scratch.extend_from_slice(&lhs[i..]);
+        self.scratch.extend_from_slice(&rhs[j..]);
+        self.intern_scratch()
+    }
+
+    pub fn intersection(&mut self, a: Hideset, b: Hideset) -> Hideset {
+        if a.is_empty() || b.is_empty() {
+            return Hideset::EMPTY;
+        }
+        if a == b {
+            return a;
+        }
+
+        let lhs = &self.sets[a.0];
+        let rhs = &self.sets[b.0];
+
+        self.scratch.clear();
+        let (mut i, mut j) = (0, 0);
+        while i < lhs.len() && j < rhs.len() {
+            match lhs[i].cmp(&rhs[j]) {
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
+                Ordering::Equal => {
+                    self.scratch.push(lhs[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        self.intern_scratch()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Whitespace {
+    None,
+    Space,
+    Newline,
+}
+
+impl Whitespace {
+    pub fn is_space(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PpToken {
+    pub kind: PpTokenKind,
+    pub whitespace: Whitespace,
+    pub hideset: Hideset,
+    pub span: Span,
 }
