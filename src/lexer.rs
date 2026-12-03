@@ -2,8 +2,8 @@ use std::io;
 use std::path::Path;
 
 use crate::{
-    Hideset, Ident, Location, PpNumber, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind,
-    SourceFile, Span, Whitespace,
+    HeaderKind, Hideset, Ident, Location, PpNumber, PpToken, PpTokenKind, Punct, QuotedData,
+    QuotedKind, SourceFile, Span, Whitespace,
 };
 
 fn trigraph(byte: u8) -> Option<u8> {
@@ -182,9 +182,46 @@ impl Lexer {
         self.lex(whitespace)
     }
 
-    pub fn next_on_line(&mut self) -> Option<PpToken> {
+    pub fn next_in_line(&mut self) -> Option<PpToken> {
         let whitespace = self.skip_horizontal_whitespace()?;
         self.lex(whitespace)
+    }
+
+    pub fn next_header_name(&mut self) -> Option<(HeaderKind, QuotedData, Span)> {
+        self.skip_horizontal_whitespace()?;
+
+        let (first, start, end, skipped) = self.read_at(self.offset)?;
+        let (kind, terminator) = match first {
+            b'"' => (HeaderKind::Quoted, b'"'),
+            b'<' => (HeaderKind::Angled, b'>'),
+            _ => return None,
+        };
+
+        self.offset = end;
+        self.start_offset = start;
+
+        self.line += skipped;
+        self.start_line = self.line;
+
+        self.at_bol = false;
+
+        self.scratch.clear();
+        while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
+            if next == b'\n' {
+                break;
+            }
+            self.advance(end, skipped);
+
+            if next == terminator {
+                return Some((kind, QuotedData::intern(&self.scratch), self.token_span()));
+            }
+            self.scratch.push(next);
+        }
+
+        self.token_span().emit_fatal(&format!(
+            "missing terminating `{}` character",
+            terminator as char
+        ));
     }
 
     fn lex(&mut self, whitespace: Whitespace) -> Option<PpToken> {

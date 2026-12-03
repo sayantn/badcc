@@ -31,7 +31,7 @@ impl Interner {
         if let Some(idx) = set.get_index_of(s) {
             return idx;
         }
-        let leaked = Box::leak(s.to_owned().into_boxed_str());
+        let leaked = Box::leak(s.to_string().into_boxed_str());
         let (idx, _) = set.insert_full(leaked);
         idx
     }
@@ -40,7 +40,7 @@ impl Interner {
         if let Some(idx) = set.get_index_of(bytes) {
             return idx;
         }
-        let leaked = Box::leak(bytes.to_owned().into_boxed_slice());
+        let leaked = Box::leak(bytes.to_vec().into_boxed_slice());
         let (idx, _) = set.insert_full(leaked);
         idx
     }
@@ -584,4 +584,10 @@ impl Display for PpToken {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         Display::fmt(&self.kind, f)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderKind {
+    Quoted,
+    Angled,
 }

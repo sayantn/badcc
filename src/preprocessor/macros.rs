@@ -3,10 +3,14 @@ use std::iter;
 use std::ops::Index;
 
 use hashbrown::HashMap;
+use jiff::ZonedDateTime;
 
+use super::filestream::TokenSource;
 use crate::{
-    Expansion, Hideset, HidesetTable, Ident, PpNumber, PpToken, PpTokenKind, PpTokenKind::*,
-    Punct::*, QuotedData, QuotedKind, Span, Whitespace,
+    Expansion, Hideset, HidesetTable, Ident, PpNumber, PpToken,
+    PpTokenKind::{self, *},
+    Punct::*,
+    QuotedData, QuotedKind, Span, Whitespace, span,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -86,7 +90,7 @@ impl LazyFrame {
 pub(super) struct Macro {
     num_params: Option<usize>,
     body: Box<[MacroToken]>,
-    span: Span,
+    pub(super) span: Span,
 }
 
 fn parse_macro_params(
@@ -233,78 +237,35 @@ fn parse_args(iter: &mut impl Iterator<Item = PpToken>, lparen_span: Span) -> (M
     }
 }
 
-fn check_arity(name: Ident, span: Span, expected: usize, got: usize) {
+fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: usize) {
+    if expected == got {
+        return;
+    }
+
     let plural = if expected == 1 {
         "argument"
     } else {
         "arguments"
     };
     if got < expected {
-        span.emit_fatal(&format!(
+        span.emit_err(&format!(
             "macro `{name}` requires {expected} {plural}, but only {got} given"
-        ))
-    } else if got > expected {
-        span.emit_fatal(&format!(
+        ));
+    } else {
+        span.emit_err(&format!(
             "macro `{name}` passed {got} arguments, but takes just {expected}"
-        ))
+        ));
     }
-}
-
-#[derive(Debug)]
-pub(super) struct TokenSource<I: Iterator<Item = PpToken>> {
-    stack: Vec<PpToken>,
-    peeked: Option<PpToken>,
-    pending_ws: Whitespace,
-    inner: I,
-}
-
-impl<I: Iterator<Item = PpToken>> TokenSource<I> {
-    pub(super) fn new(inner: I) -> Self {
-        Self {
-            stack: Vec::new(),
-            peeked: None,
-            pending_ws: Whitespace::None,
-            inner,
-        }
-    }
-
-    fn peek(&mut self) -> Option<PpToken> {
-        if let Some(&tok) = self.stack.last() {
-            return Some(tok);
-        }
-        if self.peeked.is_none() {
-            self.peeked = self.inner.next();
-        }
-        self.peeked
-    }
-
-    pub(super) fn pop_macro_token(&mut self) -> Option<PpToken> {
-        self.stack.pop()
-    }
-
-    /// Only call after `pop_macro_token()` returned `None` and a raw token was consumed
-    /// (so `stack` is empty and `peeked` is `None`).
-    pub(super) fn inner_mut(&mut self) -> &mut I {
-        debug_assert!(self.stack.is_empty() && self.peeked.is_none());
-        &mut self.inner
-    }
-}
-
-impl<I: Iterator<Item = PpToken>> Iterator for TokenSource<I> {
-    type Item = PpToken;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.stack
-            .pop()
-            .or_else(|| self.peeked.take())
-            .or_else(|| self.inner.next())
-    }
+    def_span.emit_note(&format!("macro `{name}` defined here"));
+    span::exit()
 }
 
 #[derive(Debug)]
 pub(super) struct MacroExpansionCtx {
     pub(super) macros: HashMap<Ident, Macro>,
     hidesets: RefCell<HidesetTable>,
+    date: QuotedData,
+    time: QuotedData,
 }
 
 impl Macro {
@@ -344,9 +305,12 @@ impl Macro {
 
 impl MacroExpansionCtx {
     pub(super) fn new() -> Self {
+        let now = ZonedDateTime::now();
         Self {
             macros: HashMap::new(),
             hidesets: RefCell::new(HidesetTable::new()),
+            date: QuotedData::intern(now.strftime("%b %e %Y").to_string().as_bytes()),
+            time: QuotedData::intern(now.strftime("%H:%M:%S").to_string().as_bytes()),
         }
     }
 
@@ -483,6 +447,17 @@ impl MacroExpansionCtx {
         }
     }
 
+    fn expand_builtin(&self, name: Ident, span: Span) -> Option<PpTokenKind> {
+        Some(match name {
+            Ident::__LINE__ => Number(PpNumber::intern(&span.root().line().to_string())),
+            Ident::__FILE__ => Quoted(QuotedKind::String, span.root().file()),
+            Ident::__DATE__ => Quoted(QuotedKind::String, self.date),
+            Ident::__TIME__ => Quoted(QuotedKind::String, self.time),
+            Ident::__STDC__ => Number(PpNumber::ONE),
+            _ => return None,
+        })
+    }
+
     /// Attempts to expand a single already-popped token.
     /// Returns `None` if it expanded (pushing its replacement onto `source.stack`),
     /// or `Some(token)` if it should be emitted as-is.
@@ -510,7 +485,7 @@ impl MacroExpansionCtx {
                 if num_params == 0 && args.len() == 1 && args[0].is_empty() {
                     args.clear();
                 }
-                check_arity(name, token.span, num_params, args.len());
+                check_arity(name, macro_.span, token.span, num_params, args.len());
 
                 (args, Some(rparen.hideset))
             } else {
@@ -522,9 +497,16 @@ impl MacroExpansionCtx {
             if temp.is_empty() {
                 source.pending_ws = token.whitespace & Whitespace::Space;
             } else {
-                source.stack.extend(temp.drain(..).rev());
+                source.extend(temp.drain(..));
             }
             return None;
+        }
+
+        if let Ident(name) = token.kind
+            && let Some(kind) = self.expand_builtin(name, token.span)
+        {
+            token.kind = kind;
+            token.hideset = Hideset::EMPTY;
         }
 
         Some(token)
@@ -666,13 +648,15 @@ fn paste_tokens(lhs: PpToken, rhs: PpToken, span: Span) -> PpToken {
 
 fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
     Some(match (lhs, rhs) {
-        (Ident(lhs), Ident(rhs)) => Ident(Ident::intern(&(lhs.as_str().to_owned() + rhs.as_str()))),
+        (Ident(lhs), Ident(rhs)) => {
+            Ident(Ident::intern(&(lhs.as_str().to_string() + rhs.as_str())))
+        }
         (Ident(lhs), Number(rhs)) => {
             let rhs = rhs.as_str();
             if !rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return None;
             }
-            Ident(Ident::intern(&(lhs.as_str().to_owned() + rhs)))
+            Ident(Ident::intern(&(lhs.as_str().to_string() + rhs)))
         }
         (Ident(lhs), Quoted(kind, rhs)) if lhs.as_str() == "L" && !kind.is_wide() => {
             let kind = if kind.is_char() {
@@ -683,25 +667,25 @@ fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
             Quoted(kind, rhs)
         }
         (Number(lhs), Ident(rhs)) => {
-            Number(PpNumber::intern(&(lhs.as_str().to_owned() + rhs.as_str())))
+            Number(PpNumber::intern(&(lhs.as_str().to_string() + rhs.as_str())))
         }
         (Number(lhs), Number(rhs)) => {
-            Number(PpNumber::intern(&(lhs.as_str().to_owned() + rhs.as_str())))
+            Number(PpNumber::intern(&(lhs.as_str().to_string() + rhs.as_str())))
         }
         (Number(lhs), Punct(rhs @ (Plus | Minus))) => {
             let lhs = lhs.as_str();
             if !lhs.ends_with(['e', 'E']) {
                 return None;
             }
-            Number(PpNumber::intern(&(lhs.to_owned() + rhs.as_str())))
+            Number(PpNumber::intern(&(lhs.to_string() + rhs.as_str())))
         }
-        (Number(lhs), Punct(Dot)) => Number(PpNumber::intern(&(lhs.as_str().to_owned() + "."))),
+        (Number(lhs), Punct(Dot)) => Number(PpNumber::intern(&(lhs.as_str().to_string() + "."))),
         (Punct(Dot), Number(rhs)) => {
             let rhs = rhs.as_str();
             if rhs.starts_with('.') {
                 return None;
             }
-            Number(PpNumber::intern(&(".".to_owned() + rhs)))
+            Number(PpNumber::intern(&(".".to_string() + rhs)))
         }
         (Punct(lhs), Punct(rhs)) => Punct(match (lhs, rhs) {
             (Minus, Gt) => Arrow,

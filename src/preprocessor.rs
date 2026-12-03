@@ -1,49 +1,502 @@
-use std::path::PathBuf;
+use std::fmt::Write;
+use std::io;
+use std::path::{Path, PathBuf};
 
-use self::filestream::FileStream;
-use self::macros::MacroExpansionCtx;
-use crate::QuotedKind;
-use crate::{PpTokenKind::*, Span};
+use self::filestream::{FileStream, TokenSource};
+use self::macros::{Macro, MacroExpansionCtx};
+use crate::{
+    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind, Span, Whitespace,
+};
 
 mod filestream;
 mod macros;
 
+#[derive(Debug, Clone, Copy)]
+struct CondFrame {
+    span: Span,
+    depth: usize,
+    branch_taken: bool,
+    seen_else: bool,
+}
+
 #[derive(Debug)]
 pub struct Preprocessor {
-    stream: FileStream,
-
-    macro_ctx: MacroExpansionCtx,
-    include_paths: Vec<PathBuf>,
+    source: TokenSource<FileStream>,
+    ctx: MacroExpansionCtx,
+    cond_stack: Vec<CondFrame>,
+    include_dirs: Vec<PathBuf>,
+    temp: Vec<PpToken>,
 }
 
 impl Preprocessor {
-    //! Preprocessor Directives
+    pub fn new(root: Lexer, include_dirs: &[PathBuf]) -> Self {
+        Self {
+            source: TokenSource::new(FileStream::new(root)),
+            ctx: MacroExpansionCtx::new(),
+            cond_stack: Vec::new(),
+            include_dirs: include_dirs.to_vec(),
+            temp: Vec::new(),
+        }
+    }
 
-    fn line(&mut self, span: Span) {
-        let line = if let Some(token) = self.stream.next_on_line() {
-            if let Number(line) = token.kind
-                && let Ok(line) = line.as_str().parse()
+    /// Appends the next top-level token or complete macro expansion to `out`.
+    /// Returns `false` on EOF.
+    pub fn next_chunk(&mut self, out: &mut Vec<PpToken>) -> bool {
+        debug_assert!(!self.source.has_macro_tokens());
+        let start_len = out.len();
+
+        while out.len() == start_len {
+            let Some(token) = self.source.next() else {
+                if let Some(top) = self.cond_stack.last() {
+                    top.span.emit_fatal("unterminated `#if`");
+                }
+                return false;
+            };
+
+            // Catch `#if 1` left open at EOF of an `#include`d header.
+            if let Some(top) = self.cond_stack.last()
+                && self.source.inner().depth() < top.depth
             {
-                line
-            } else {
-                token.span.emit_fatal(&format!(
-                    "`{token}` after `#line` is not a positive integer"
-                ))
+                top.span.emit_fatal("unterminated `#if`");
             }
-        } else {
-            span.emit_fatal("unexpected end of line after `#line`")
-        };
 
-        if let Some(token) = self.stream.next_on_line() {
-            if let Quoted(QuotedKind::String, file) = token.kind {
-                self.stream.current_mut().set_file(file);
-            } else {
-                token
-                    .span
-                    .emit_fatal(&format!("{token} is not a valid filename"))
+            if token.kind == PpTokenKind::Pound && token.whitespace == Whitespace::Newline {
+                self.handle_directive(token.span);
+                continue;
+            }
+
+            if let Some(emitted) =
+                self.ctx
+                    .try_expand_token(&mut self.source, token, &mut self.temp)
+            {
+                out.push(emitted);
+                break;
+            }
+
+            while let Some(token) = self.source.pop_macro_token() {
+                if let Some(emitted) =
+                    self.ctx
+                        .try_expand_token(&mut self.source, token, &mut self.temp)
+                {
+                    out.push(emitted);
+                }
             }
         }
 
-        self.stream.current_mut().set_line(line);
+        true
+    }
+
+    fn handle_directive(&mut self, pound_span: Span) {
+        let Some(dir) = self.source.inner_mut().next_in_line() else {
+            return; // null directive `#`
+        };
+
+        let dir_span = pound_span.merge(dir.span);
+
+        let PpTokenKind::Ident(name) = dir.kind else {
+            dir_span.emit_fatal(&format!("invalid preprocessing directive `#{dir}`"))
+        };
+        match name {
+            Ident::DEFINE => self.handle_define(dir_span),
+            Ident::UNDEF => self.handle_undef(dir_span),
+            Ident::IFDEF => self.handle_ifdef(dir_span, false),
+            Ident::IFNDEF => self.handle_ifdef(dir_span, true),
+            Ident::IF => self.handle_if(dir_span),
+            Ident::ELIF => self.handle_elif(dir_span),
+            Ident::ELSE => self.handle_else(dir_span),
+            Ident::ENDIF => self.handle_endif(dir_span),
+            Ident::INCLUDE => self.handle_include(dir_span),
+            Ident::ERROR => self.handle_error(dir_span),
+            Ident::LINE => self.handle_line(dir_span),
+            Ident::PRAGMA => self.handle_pragma(dir_span),
+            _ => dir_span.emit_fatal(&format!("invalid preprocessing directive `#{dir}`")),
+        }
+    }
+
+    fn handle_define(&mut self, dir_span: Span) {
+        let Some(name_tok) = self.source.inner_mut().next_in_line() else {
+            dir_span.emit_fatal("no macro name given in `#define` directive");
+        };
+        let PpTokenKind::Ident(name) = name_tok.kind else {
+            name_tok.span.emit_fatal("macro names must be identifiers");
+        };
+        if name == Ident::DEFINED {
+            name_tok
+                .span
+                .emit_fatal("`defined` cannot be used as a macro name");
+        }
+
+        let macro_ = Macro::parse(&mut self.source.inner_mut().in_line(), name_tok.span);
+
+        if let Some(prev) = self.ctx.macros.insert(name, macro_) {
+            name_tok
+                .span
+                .emit_warn(&format!("redefinition of macro `{name}`"));
+            prev.span.emit_note("previous definition was here");
+        }
+    }
+
+    fn handle_undef(&mut self, dir_span: Span) {
+        let Some(name_tok) = self.source.inner_mut().next_in_line() else {
+            dir_span.emit_fatal("no macro name given in `#undef` directive")
+        };
+        let PpTokenKind::Ident(name) = name_tok.kind else {
+            name_tok.span.emit_fatal("macro names must be identifiers");
+        };
+        if name == Ident::DEFINED {
+            name_tok
+                .span
+                .emit_fatal("`defined` cannot be used as a macro name");
+        }
+
+        self.ctx.macros.remove(&name);
+        self.warn_trailing_tokens("undef");
+    }
+
+    fn skip_inactive_branch(&mut self) {
+        let mut nest = 0usize;
+
+        loop {
+            let Some(tok) = self.source.inner_mut().next_in_current() else {
+                let frame = self.cond_stack.last().unwrap();
+                frame.span.emit_fatal("unterminated `#if`");
+            };
+
+            if tok.kind != PpTokenKind::Pound || tok.whitespace != Whitespace::Newline {
+                continue;
+            }
+
+            let Some(dir) = self.source.inner_mut().next_in_line() else {
+                continue;
+            };
+            let PpTokenKind::Ident(name) = dir.kind else {
+                self.source.inner_mut().skip_line();
+                continue;
+            };
+
+            let dir_span = tok.span.merge(dir.span);
+            match name {
+                Ident::IF | Ident::IFDEF | Ident::IFNDEF => {
+                    nest += 1;
+                    self.source.inner_mut().skip_line();
+                }
+                Ident::ENDIF if nest > 0 => {
+                    nest -= 1;
+                    self.source.inner_mut().skip_line();
+                }
+                Ident::ENDIF => {
+                    self.warn_trailing_tokens("endif");
+                    self.cond_stack.pop();
+                    return;
+                }
+                Ident::ELSE if nest == 0 => {
+                    let frame = self.cond_stack.last_mut().unwrap();
+                    if frame.seen_else {
+                        dir_span.emit_fatal("`#else` after `#else`");
+                    }
+                    frame.seen_else = true;
+
+                    let take_branch = !frame.branch_taken;
+                    frame.branch_taken = true;
+
+                    self.warn_trailing_tokens("else");
+                    if take_branch {
+                        return;
+                    }
+                }
+                Ident::ELIF if nest == 0 => {
+                    let (seen_else, branch_taken) = {
+                        let frame = self.cond_stack.last().unwrap();
+                        (frame.seen_else, frame.branch_taken)
+                    };
+                    if seen_else {
+                        dir_span.emit_fatal("`#elif` after `#else`");
+                    }
+                    if branch_taken {
+                        self.source.inner_mut().skip_line();
+                    } else if self.eval_if_line(dir_span) {
+                        self.cond_stack.last_mut().unwrap().branch_taken = true;
+                        return;
+                    }
+                }
+                _ => self.source.inner_mut().skip_line(),
+            }
+        }
+    }
+
+    fn push_cond(&mut self, span: Span, cond: bool) {
+        let depth = self.source.inner().depth();
+        self.cond_stack.push(CondFrame {
+            span,
+            depth,
+            branch_taken: cond,
+            seen_else: false,
+        });
+        if !cond {
+            self.skip_inactive_branch();
+        }
+    }
+
+    fn handle_ifdef(&mut self, dir_span: Span, invert: bool) {
+        let dir_name = if invert { Ident::IFNDEF } else { Ident::IFDEF };
+        let Some(name_tok) = self.source.inner_mut().next_in_line() else {
+            dir_span.emit_fatal(&format!("no macro name given in `#{dir_name}` directive"));
+        };
+        let PpTokenKind::Ident(name) = name_tok.kind else {
+            name_tok.span.emit_fatal("macro names must be identifiers");
+        };
+        self.warn_trailing_tokens(dir_name.as_str());
+
+        let cond = self.ctx.macros.contains_key(&name) ^ invert;
+        self.push_cond(dir_span, cond);
+    }
+
+    fn eval_if_line(&mut self, dir_span: Span) -> bool {
+        let mut expr_tokens = Vec::new();
+
+        self.ctx.expand_if_tokens(
+            &mut TokenSource::new(self.source.inner_mut().in_line()),
+            &mut expr_tokens,
+        );
+
+        let _ = (expr_tokens, dir_span);
+
+        todo!()
+    }
+
+    fn handle_if(&mut self, dir_span: Span) {
+        let cond = self.eval_if_line(dir_span);
+        self.push_cond(dir_span, cond);
+    }
+
+    fn handle_elif(&mut self, dir_span: Span) {
+        let Some(frame) = self
+            .cond_stack
+            .last()
+            .filter(|frame| frame.depth == self.source.inner().depth())
+        else {
+            dir_span.emit_fatal("`#elif` without `#if`");
+        };
+        if frame.seen_else {
+            dir_span.emit_fatal("`#elif` after `#else`");
+        }
+        // Active code guarantees an earlier branch was already taken.
+        debug_assert!(frame.branch_taken);
+
+        self.source.inner_mut().skip_line();
+        self.skip_inactive_branch();
+    }
+
+    fn handle_else(&mut self, dir_span: Span) {
+        let Some(frame) = self
+            .cond_stack
+            .last_mut()
+            .filter(|frame| frame.depth == self.source.inner().depth())
+        else {
+            dir_span.emit_fatal("`#else` without `#if`");
+        };
+        if frame.seen_else {
+            dir_span.emit_fatal("`#else` after `#else`");
+        }
+        frame.seen_else = true;
+
+        self.warn_trailing_tokens("else");
+        self.skip_inactive_branch();
+    }
+
+    fn handle_endif(&mut self, dir_span: Span) {
+        if self
+            .cond_stack
+            .pop()
+            .is_none_or(|frame| frame.depth != self.source.inner().depth())
+        {
+            dir_span.emit_fatal("`#endif` without `#if`");
+        }
+        self.warn_trailing_tokens("endif");
+    }
+
+    fn resolve_include(&self, kind: HeaderKind, name: QuotedData, include_site: Span) -> Lexer {
+        let path_str = str::from_utf8(name.as_bytes())
+            .unwrap_or_else(|_| include_site.emit_fatal("non-UTF-8 path in `#include` directive"));
+        let rel = Path::new(path_str);
+
+        if rel.is_absolute() {
+            return try_open_header(rel, include_site).unwrap_or_else(|| {
+                include_site.emit_fatal(&format!("`{path_str}`: file not found"))
+            });
+        }
+
+        // For `#include "..."`, check the physical directory of the current file first
+        if kind == HeaderKind::Quoted
+            && let Some(cur_dir) = include_site.start.src.path().parent()
+            && let Some(lexer) = try_open_header(&cur_dir.join(rel), include_site)
+        {
+            return lexer;
+        }
+
+        for dir in &self.include_dirs {
+            if let Some(lexer) = try_open_header(&dir.join(rel), include_site) {
+                return lexer;
+            }
+        }
+
+        include_site.emit_fatal(&format!("`{path_str}`: file not found"))
+    }
+
+    fn handle_include(&mut self, dir_span: Span) {
+        const MAX_INCLUDE_DEPTH: usize = 200;
+
+        let (kind, name, header_span) =
+            if let Some((kind, name, span)) = self.source.inner_mut().next_header_name() {
+                self.warn_trailing_tokens("include");
+                (kind, name, span)
+            } else {
+                let mut tokens = Vec::new();
+                self.ctx.expand_tokens(
+                    &mut TokenSource::new(self.source.inner_mut().in_line()),
+                    &mut tokens,
+                );
+                parse_expanded_include(&tokens, dir_span)
+            };
+
+        if name == QuotedData::EMPTY {
+            header_span.emit_fatal("empty filename in `#include`");
+        }
+
+        let include_site = dir_span.merge(header_span);
+        if self.source.inner().depth() >= MAX_INCLUDE_DEPTH {
+            include_site.emit_fatal("#include nested too deeply");
+        }
+
+        let lexer = self.resolve_include(kind, name, include_site);
+        self.source.inner_mut().push(lexer, include_site);
+    }
+
+    fn handle_error(&mut self, dir_span: Span) {
+        let mut msg = String::new();
+        let mut first = true;
+        for tok in self.source.inner_mut().in_line() {
+            if !first && tok.whitespace.is_space() {
+                msg.push(' ');
+            }
+            first = false;
+            write!(msg, "{tok}").unwrap();
+        }
+        if msg.is_empty() {
+            dir_span.emit_fatal("#error");
+        }
+        dir_span.emit_fatal(&format!("#error {msg}"));
+    }
+
+    fn handle_line(&mut self, dir_span: Span) {
+        let mut tokens = Vec::new();
+        self.ctx.expand_tokens(
+            &mut TokenSource::new(self.source.inner_mut().in_line()),
+            &mut tokens,
+        );
+
+        let [line_tok, rest @ ..] = tokens.as_slice() else {
+            dir_span.emit_fatal("unexpected end of line after `#line`");
+        };
+        let line = match line_tok.kind {
+            PpTokenKind::Number(n) if let Ok(v @ 1..) = n.as_str().parse() => v,
+            _ => line_tok.span.emit_fatal(&format!(
+                "`{line_tok}` after `#line` is not a positive integer"
+            )),
+        };
+
+        let file = match rest {
+            [] => None,
+            [file_tok, extra @ ..] => {
+                let PpTokenKind::Quoted(QuotedKind::String, file) = file_tok.kind else {
+                    file_tok
+                        .span
+                        .emit_fatal(&format!("`{file_tok}` is not a valid filename"));
+                };
+                if let Some(tok) = extra.first() {
+                    tok.span
+                        .emit_warn("extra tokens at end of `#line` directive");
+                }
+                Some(file)
+            }
+        };
+
+        self.source.inner_mut().current_mut().set_line(line);
+        if let Some(file) = file {
+            self.source.inner_mut().current_mut().set_file(file);
+        }
+    }
+
+    fn handle_pragma(&mut self, _dir_span: Span) {
+        // currently no pragmas are supported
+        self.source.inner_mut().skip_line();
+    }
+
+    fn warn_trailing_tokens(&mut self, directive: &str) {
+        if let Some(extra) = self.source.inner_mut().next_in_line() {
+            extra
+                .span
+                .emit_warn(&format!("extra tokens at end of `#{directive}` directive"));
+            self.source.inner_mut().skip_line();
+        }
+    }
+}
+
+fn parse_expanded_include(tokens: &[PpToken], dir_span: Span) -> (HeaderKind, QuotedData, Span) {
+    match tokens {
+        [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::String, data) = tok.kind => {
+            if let Some(extra) = rest.first() {
+                extra
+                    .span
+                    .emit_warn("extra tokens at the end of `#include` directive");
+            }
+            (HeaderKind::Quoted, data, tok.span)
+        }
+        [lt, rest @ ..] if lt.kind == PpTokenKind::Punct(Punct::Lt) => {
+            // Find the *first* `>`, not `tokens.last()`, so `<a.h> <b.h>` warns instead of
+            // mangling into `"a.h> <b.h"`.
+            let Some(gt_idx) = rest
+                .iter()
+                .position(|t| t.kind == PpTokenKind::Punct(Punct::Gt))
+            else {
+                lt.span.emit_fatal("missing terminating `>` character");
+            };
+
+            if let Some(extra) = rest.get(gt_idx + 1) {
+                extra
+                    .span
+                    .emit_warn("extra tokens at end of `#include` directive");
+            }
+
+            let mut bytes = Vec::new();
+            for (i, tok) in rest[..gt_idx].iter().enumerate() {
+                if i > 0 && tok.whitespace.is_space() {
+                    bytes.push(b' ');
+                }
+                tok.kind.write_bytes(&mut bytes);
+            }
+
+            (
+                HeaderKind::Angled,
+                QuotedData::intern(&bytes),
+                lt.span.merge(rest[gt_idx].span),
+            )
+        }
+        _ => dir_span.emit_fatal("`#include` expects \"FILENAME\" or <FILENAME>"),
+    }
+}
+
+fn try_open_header(path: &Path, span: Span) -> Option<Lexer> {
+    match Lexer::open(path) {
+        Ok(src) => Some(src),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(err) => span.emit_fatal(&format!("failed to read `{}`: {err}", path.display())),
     }
 }

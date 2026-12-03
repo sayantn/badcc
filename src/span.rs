@@ -458,7 +458,7 @@ impl Span {
 
     pub fn emit_fatal(self, message: &str) -> ! {
         self.emit_msg(message, Level::Error);
-        panic::resume_unwind(Box::new(FatalError))
+        exit()
     }
 
     pub fn emit_err(self, message: &str) {
@@ -614,6 +614,10 @@ static TERMINAL_WIDTH: LazyLock<usize> = LazyLock::new(|| {
         .filter(|&w| w > 0)
         .unwrap_or(100)
 });
+
+pub fn exit() -> ! {
+    panic::resume_unwind(Box::new(FatalError))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FatalError;
