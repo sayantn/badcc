@@ -157,33 +157,22 @@ impl Preprocessor {
         let mut nest = 0usize;
 
         loop {
-            let Some(tok) = self.source.inner_mut().next_in_current() else {
+            let Some(pound_span) = self.source.inner_mut().skip_to_next_directive() else {
                 let frame = self.cond_stack.last().unwrap();
                 frame.span.emit_fatal("unterminated `#if`");
             };
-
-            if tok.kind != PpTokenKind::Pound || tok.whitespace != Whitespace::Newline {
-                continue;
-            }
 
             let Some(dir) = self.source.inner_mut().next_in_line() else {
                 continue;
             };
             let PpTokenKind::Ident(name) = dir.kind else {
-                self.source.inner_mut().skip_line();
-                continue;
+                continue; // `at_bol == false`, next iteration raw-skips the rest of the line
             };
 
-            let dir_span = tok.span.merge(dir.span);
+            let dir_span = pound_span.merge(dir.span);
             match name {
-                Ident::IF | Ident::IFDEF | Ident::IFNDEF => {
-                    nest += 1;
-                    self.source.inner_mut().skip_line();
-                }
-                Ident::ENDIF if nest > 0 => {
-                    nest -= 1;
-                    self.source.inner_mut().skip_line();
-                }
+                Ident::IF | Ident::IFDEF | Ident::IFNDEF => nest += 1,
+                Ident::ENDIF if nest > 0 => nest -= 1,
                 Ident::ENDIF => {
                     self.warn_trailing_tokens("endif");
                     self.cond_stack.pop();
@@ -212,14 +201,12 @@ impl Preprocessor {
                     if seen_else {
                         dir_span.emit_fatal("`#elif` after `#else`");
                     }
-                    if branch_taken {
-                        self.source.inner_mut().skip_line();
-                    } else if self.eval_if_line(dir_span) {
+                    if !branch_taken && self.eval_if_line(dir_span) {
                         self.cond_stack.last_mut().unwrap().branch_taken = true;
                         return;
                     }
                 }
-                _ => self.source.inner_mut().skip_line(),
+                _ => {}
             }
         }
     }
@@ -283,7 +270,7 @@ impl Preprocessor {
         // Active code guarantees an earlier branch was already taken.
         debug_assert!(frame.branch_taken);
 
-        self.source.inner_mut().skip_line();
+        self.source.inner_mut().current_mut().skip_line();
         self.skip_inactive_branch();
     }
 
@@ -429,7 +416,7 @@ impl Preprocessor {
 
     fn handle_pragma(&mut self, _dir_span: Span) {
         // currently no pragmas are supported
-        self.source.inner_mut().skip_line();
+        self.source.inner_mut().current_mut().skip_line();
     }
 
     fn warn_trailing_tokens(&mut self, directive: &str) {
@@ -437,7 +424,7 @@ impl Preprocessor {
             extra
                 .span
                 .emit_warn(&format!("extra tokens at end of `#{directive}` directive"));
-            self.source.inner_mut().skip_line();
+            self.source.inner_mut().current_mut().skip_line();
         }
     }
 }

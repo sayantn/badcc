@@ -315,7 +315,7 @@ impl MacroExpansionCtx {
     }
 
     fn is_hidden(&self, hs: Hideset, name: Ident) -> bool {
-        self.hidesets.borrow().contains(hs, name)
+        !hs.is_empty() && self.hidesets.borrow().contains(hs, name)
     }
 
     fn expand(
@@ -384,6 +384,13 @@ impl MacroExpansionCtx {
         }
 
         out[0].whitespace = call_tok.whitespace;
+
+        if !out
+            .iter()
+            .any(|t| matches!(t.kind, Ident(_) | Punct(RParen)))
+        {
+            return;
+        }
 
         let mut hidesets = self.hidesets.borrow_mut();
 
@@ -648,15 +655,13 @@ fn paste_tokens(lhs: PpToken, rhs: PpToken, span: Span) -> PpToken {
 
 fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
     Some(match (lhs, rhs) {
-        (Ident(lhs), Ident(rhs)) => {
-            Ident(Ident::intern(&(lhs.as_str().to_string() + rhs.as_str())))
-        }
+        (Ident(lhs), Ident(rhs)) => Ident(with_concat(lhs.as_str(), rhs.as_str(), Ident::intern)),
         (Ident(lhs), Number(rhs)) => {
             let rhs = rhs.as_str();
             if !rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return None;
             }
-            Ident(Ident::intern(&(lhs.as_str().to_string() + rhs)))
+            Ident(with_concat(lhs.as_str(), rhs, Ident::intern))
         }
         (Ident(lhs), Quoted(kind, rhs)) if lhs.as_str() == "L" && !kind.is_wide() => {
             let kind = if kind.is_char() {
@@ -667,25 +672,25 @@ fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
             Quoted(kind, rhs)
         }
         (Number(lhs), Ident(rhs)) => {
-            Number(PpNumber::intern(&(lhs.as_str().to_string() + rhs.as_str())))
+            Number(with_concat(lhs.as_str(), rhs.as_str(), PpNumber::intern))
         }
         (Number(lhs), Number(rhs)) => {
-            Number(PpNumber::intern(&(lhs.as_str().to_string() + rhs.as_str())))
+            Number(with_concat(lhs.as_str(), rhs.as_str(), PpNumber::intern))
         }
         (Number(lhs), Punct(rhs @ (Plus | Minus))) => {
             let lhs = lhs.as_str();
             if !lhs.ends_with(['e', 'E']) {
                 return None;
             }
-            Number(PpNumber::intern(&(lhs.to_string() + rhs.as_str())))
+            Number(with_concat(lhs, rhs.as_str(), PpNumber::intern))
         }
-        (Number(lhs), Punct(Dot)) => Number(PpNumber::intern(&(lhs.as_str().to_string() + "."))),
+        (Number(lhs), Punct(Dot)) => Number(with_concat(lhs.as_str(), ".", PpNumber::intern)),
         (Punct(Dot), Number(rhs)) => {
             let rhs = rhs.as_str();
             if rhs.starts_with('.') {
                 return None;
             }
-            Number(PpNumber::intern(&(".".to_string() + rhs)))
+            Number(with_concat(".", rhs, PpNumber::intern))
         }
         (Punct(lhs), Punct(rhs)) => Punct(match (lhs, rhs) {
             (Minus, Gt) => Arrow,
@@ -714,4 +719,19 @@ fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
         (Pound, Pound) => DoublePound,
         _ => return None,
     })
+}
+
+fn with_concat<T>(a: &str, b: &str, f: impl FnOnce(&str) -> T) -> T {
+    let mut buf = [0u8; 128];
+    let len = a.len() + b.len();
+    if len <= buf.len() {
+        buf[..a.len()].copy_from_slice(a.as_bytes());
+        buf[a.len()..len].copy_from_slice(b.as_bytes());
+        f(str::from_utf8(&buf[..len]).unwrap())
+    } else {
+        let mut s = String::with_capacity(len);
+        s.push_str(a);
+        s.push_str(b);
+        f(&s)
+    }
 }

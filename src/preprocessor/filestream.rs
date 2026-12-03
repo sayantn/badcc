@@ -30,16 +30,6 @@ impl FileStream {
             .map_or(&mut self.root, |(lexer, _)| lexer)
     }
 
-    pub(super) fn next_in_current(&mut self) -> Option<PpToken> {
-        if let Some((lexer, expansion)) = self.includes.last_mut() {
-            let mut tok = lexer.next_token()?;
-            tok.span = tok.span.with_parent(*expansion);
-            Some(tok)
-        } else {
-            self.root.next_token()
-        }
-    }
-
     pub(super) fn next_in_line(&mut self) -> Option<PpToken> {
         if let Some((lexer, expansion)) = self.includes.last_mut() {
             let mut tok = lexer.next_in_line()?;
@@ -59,12 +49,16 @@ impl FileStream {
         }
     }
 
-    pub(super) fn in_line(&mut self) -> InLineIter<'_> {
-        InLineIter(self)
+    pub(super) fn skip_to_next_directive(&mut self) -> Option<Span> {
+        if let Some((lexer, expansion)) = self.includes.last_mut() {
+            Some(lexer.skip_to_next_directive()?.with_parent(*expansion))
+        } else {
+            self.root.skip_to_next_directive()
+        }
     }
 
-    pub(super) fn skip_line(&mut self) {
-        while self.next_in_line().is_some() {}
+    pub(super) fn in_line(&mut self) -> InLineIter<'_> {
+        InLineIter(self)
     }
 }
 

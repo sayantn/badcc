@@ -2,6 +2,7 @@
     unreachable_pub,
     unused_macro_rules,
     unused_qualifications,
+    clippy::arbitrary_source_item_ordering,
     clippy::pedantic,
     clippy::allow_attributes,
     clippy::clone_on_ref_ptr,

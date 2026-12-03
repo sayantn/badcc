@@ -374,12 +374,12 @@ impl Lexer {
                         self.advance(end, s);
                         self.quoted(QuotedKind::WideString)
                     }
-                    _ => self.ident(b'L'),
+                    _ => self.ident(),
                 };
                 return Some(self.finish_token(kind, whitespace));
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let kind = self.ident(first);
+                let kind = self.ident();
                 return Some(self.finish_token(kind, whitespace));
             }
             other => return Some(self.finish_token(Misc(other), whitespace)),
@@ -463,22 +463,56 @@ impl Lexer {
     }
 
     fn block_comment(&mut self) {
-        let mut prev_star = false;
-        while let Some((b, _, end, skipped)) = self.read_at(self.offset) {
-            self.advance(end, skipped + usize::from(b == b'\n'));
-            if prev_star && b == b'/' {
-                return;
+        // Trigraphs can never produce `*`, `/`, or `\n`, and every physical `\n`
+        // increments `self.line` even inside a line splice. The only splice that
+        // affects comment termination is `*\<newline>/`, which still starts at `*`.
+        while let Some(rel) = memchr::memchr2(b'*', b'\n', &self.bytes[self.offset..]) {
+            self.offset += rel;
+            if self.bytes[self.offset] == b'\n' {
+                self.offset += 1;
+                self.line += 1;
+                continue;
             }
-            prev_star = b == b'*';
+
+            self.offset += 1;
+            while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
+                match next {
+                    b'/' => {
+                        self.advance(end, skipped);
+                        return;
+                    }
+                    b'*' => self.advance(end, skipped),
+                    _ => break,
+                }
+            }
         }
 
         Span::new(self.token_location(), 2).emit_fatal("unterminated block comment")
     }
 
-    fn ident(&mut self, first: u8) -> PpTokenKind {
-        self.scratch.clear();
-        self.scratch.push(first);
+    fn ident(&mut self) -> PpTokenKind {
+        let start = self.start_offset;
+        let mut i = self.offset;
+        while let Some(&b) = self.bytes.get(i) {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                i += 1;
+            } else if b == b'\\' || (b == b'?' && self.bytes.get(i + 1) == Some(&b'?')) {
+                self.scratch.clear();
+                self.scratch.extend_from_slice(&self.bytes[start..i]);
+                self.offset = i;
+                return self.ident_slow();
+            } else {
+                break;
+            }
+        }
 
+        self.offset = i;
+        let s = str::from_utf8(&self.bytes[start..i]).unwrap();
+        PpTokenKind::Ident(Ident::intern_static(s))
+    }
+
+    #[cold]
+    fn ident_slow(&mut self) -> PpTokenKind {
         while let Some((next, _, end, skipped)) = self.read_at(self.offset)
             && (next.is_ascii_alphanumeric() || next == b'_')
         {
@@ -491,9 +525,38 @@ impl Lexer {
     }
 
     fn number(&mut self, prefix: &[u8]) -> PpTokenKind {
-        self.scratch.clear();
-        self.scratch.extend_from_slice(prefix);
+        // If a splice already occurred between `.` and the first digit, use the slow path.
+        if self.offset - self.start_offset != prefix.len() {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(prefix);
+            return self.number_slow();
+        }
 
+        let start = self.start_offset;
+        let mut i = self.offset;
+        while let Some(&b) = self.bytes.get(i) {
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.')
+                || (matches!(b, b'+' | b'-') && matches!(self.bytes[i - 1], b'e' | b'E'))
+            {
+                i += 1;
+            } else if b == b'\\' || (b == b'?' && self.bytes.get(i + 1) == Some(&b'?')) {
+                self.scratch.clear();
+                self.scratch.extend_from_slice(&self.bytes[start..i]);
+                self.offset = i;
+                return self.number_slow();
+            } else {
+                break;
+            }
+        }
+
+        self.offset = i;
+        let s = str::from_utf8(&self.bytes[start..i]).unwrap();
+        PpTokenKind::Number(PpNumber::intern_static(s))
+    }
+
+    #[cold]
+    fn number_slow(&mut self) -> PpTokenKind {
         while let Some((next, _, end, skipped)) = self.read_at(self.offset)
             && (next.is_ascii_alphanumeric()
                 || matches!(next, b'_' | b'.')
@@ -510,9 +573,57 @@ impl Lexer {
 
     fn quoted(&mut self, kind: QuotedKind) -> PpTokenKind {
         let terminator = kind.terminator();
-        self.scratch.clear();
+        let content_start = self.offset;
+        let mut i = content_start;
 
+        while let Some(&b) = self.bytes.get(i) {
+            if b == terminator {
+                self.offset = i + 1;
+                return PpTokenKind::Quoted(
+                    kind,
+                    QuotedData::intern_static(&self.bytes[content_start..i]),
+                );
+            }
+            if b == b'\n' {
+                self.offset = i;
+                self.token_span()
+                    .emit_fatal(&format!("newline in {} literal", kind.desc()));
+            }
+            if b == b'\\' {
+                // Keep ordinary escapes (`\"`, `\n`, `\t`, ...) on the fast path;
+                // fall back only for line splices, `\\` (could precede a splice), or `\?`.
+                if let Some(&next) = self.bytes.get(i + 1)
+                    && !matches!(next, b'\n' | b'\r' | b'\\' | b'?')
+                {
+                    i += 2;
+                    continue;
+                }
+                self.scratch.clear();
+                self.scratch
+                    .extend_from_slice(&self.bytes[content_start..i]);
+                self.offset = i;
+                return self.quoted_slow(kind);
+            }
+            if b == b'?' && self.bytes.get(i + 1) == Some(&b'?') {
+                self.scratch.clear();
+                self.scratch
+                    .extend_from_slice(&self.bytes[content_start..i]);
+                self.offset = i;
+                return self.quoted_slow(kind);
+            }
+            i += 1;
+        }
+
+        self.offset = i;
+        self.token_span()
+            .emit_fatal(&format!("unterminated {} literal", kind.desc()))
+    }
+
+    #[cold]
+    fn quoted_slow(&mut self, kind: QuotedKind) -> PpTokenKind {
+        let terminator = kind.terminator();
         let mut escaped = false;
+
         while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
             if next == b'\n' {
                 self.token_span()
@@ -529,5 +640,103 @@ impl Lexer {
 
         self.token_span()
             .emit_fatal(&format!("unterminated {} literal", kind.desc()))
+    }
+
+    /// Skips tokens in an inactive `#if` branch until the next `#` at the start of a
+    /// logical line, returning its `Span` (or `None` at EOF).
+    pub fn skip_to_next_directive(&mut self) -> Option<Span> {
+        loop {
+            if self.at_bol {
+                let (b, start, end, skipped) = self.read_at(self.offset)?;
+                match b {
+                    b'\n' => self.advance(end, skipped + 1),
+                    b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.advance(end, skipped),
+                    b'/' if let Some((b'*', _, end2, skipped2)) = self.read_at(end) => {
+                        self.start_offset = start;
+                        self.start_line = self.line + skipped;
+                        self.advance(end2, skipped + skipped2);
+                        self.block_comment();
+                    }
+                    b'#' => {
+                        self.start_offset = start;
+                        self.start_line = self.line + skipped;
+                        self.advance(end, skipped);
+                        self.at_bol = false;
+                        // `##` at BOL is not a directive.
+                        if !self.eat(b'#') {
+                            return Some(self.token_span());
+                        }
+                    }
+                    _ => self.at_bol = false,
+                }
+            } else {
+                self.skip_inactive_line()?;
+            }
+        }
+    }
+
+    fn skip_inactive_line(&mut self) -> Option<()> {
+        loop {
+            while let Some(&b) = self.bytes.get(self.offset) {
+                if matches!(b, b'\n' | b'/' | b'"' | b'\'' | b'\\' | b'?') {
+                    break;
+                }
+                self.offset += 1;
+            }
+
+            let (b, start, end, skipped) = self.read_at(self.offset)?;
+            match b {
+                b'\n' => {
+                    self.advance(end, skipped + 1);
+                    self.at_bol = true;
+                    return Some(());
+                }
+                b'/' if let Some((b'*', _, end2, skipped2)) = self.read_at(end) => {
+                    self.start_offset = start;
+                    self.start_line = self.line + skipped;
+                    self.advance(end2, skipped + skipped2);
+                    self.block_comment();
+                }
+                b'"' | b'\'' => {
+                    self.start_offset = start;
+                    self.start_line = self.line + skipped;
+                    self.advance(end, skipped);
+                    let kind = if b == b'"' {
+                        QuotedKind::String
+                    } else {
+                        QuotedKind::Char
+                    };
+                    self.skip_quoted(kind);
+                }
+                _ => self.advance(end, skipped),
+            }
+        }
+    }
+
+    fn skip_quoted(&mut self, kind: QuotedKind) {
+        let terminator = kind.terminator();
+        let mut escaped = false;
+
+        while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
+            if next == b'\n' {
+                self.token_span()
+                    .emit_fatal(&format!("newline in {} literal", kind.desc()));
+            }
+            self.advance(end, skipped);
+
+            if next == terminator && !escaped {
+                return;
+            }
+            escaped = !escaped && next == b'\\';
+        }
+
+        self.token_span()
+            .emit_fatal(&format!("unterminated {} literal", kind.desc()))
+    }
+
+    pub fn skip_line(&mut self) {
+        if !self.at_bol {
+            self.skip_inactive_line();
+        }
     }
 }
