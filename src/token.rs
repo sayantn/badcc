@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use std::{mem, slice};
 
-use crate::{Hideset, Ident, PpNumber, QuotedData, Span};
+use crate::{Ident, PpNumber, QuotedData, Span};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum QuotedKind {
@@ -240,7 +240,6 @@ impl BitAndAssign for Whitespace {
 pub struct PpToken {
     pub kind: PpTokenKind,
     pub whitespace: Whitespace,
-    pub hideset: Hideset,
     pub span: Span,
 }
 

@@ -6,9 +6,9 @@ use hashbrown::HashMap;
 use jiff::ZonedDateTime;
 
 use super::filestream::TokenSource;
-use super::hideset::HidesetTable;
+use super::hideset::{ExpToken, Hideset, HidesetTable};
 use crate::{
-    Expansion, Hideset, Ident, PpNumber, PpToken,
+    Expansion, Ident, PpNumber, PpToken,
     PpTokenKind::{self, *},
     Punct::*,
     QuotedData, QuotedKind, Span, Whitespace, span,
@@ -75,15 +75,19 @@ impl MacroExpansionCtx {
         }
     }
 
+    pub(super) fn is_defined(&self, name: Ident) -> bool {
+        self.macros.contains_key(&name) || is_builtin(name)
+    }
+
     /// Attempts to expand a single already-popped token.
     /// Returns `None` if it expanded (pushing its replacement onto `source.stack`),
     /// or `Some(token)` if it should be emitted as-is.
     pub(super) fn try_expand_token(
         &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
-        mut token: PpToken,
-        temp: &mut Vec<PpToken>,
-    ) -> Option<PpToken> {
+        source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
+        mut token: ExpToken,
+        temp: &mut Vec<ExpToken>,
+    ) -> Option<ExpToken> {
         token.whitespace |= source.pending_ws.take();
 
         if let Ident(name) = token.kind
@@ -131,20 +135,20 @@ impl MacroExpansionCtx {
 
     pub(super) fn expand_tokens(
         &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
         out: &mut Vec<PpToken>,
     ) {
         let mut temp = Vec::new();
         while let Some(token) = source.next() {
             if let Some(token) = self.try_expand_token(source, token, &mut temp) {
-                out.push(token);
+                out.push(token.tok);
             }
         }
     }
 
     pub(super) fn expand_if_tokens(
         &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
         out: &mut Vec<PpToken>,
     ) {
         let mut temp = Vec::new();
@@ -153,9 +157,9 @@ impl MacroExpansionCtx {
                 continue;
             };
             if token.kind == Ident(Ident::DEFINED) {
-                out.push(self.eval_defined(source, token));
+                out.push(self.eval_defined(source, token.tok));
             } else {
-                out.push(token);
+                out.push(token.tok);
             }
         }
     }
@@ -168,10 +172,10 @@ impl MacroExpansionCtx {
         &self,
         macro_: &Macro,
         name: Ident,
-        call_tok: PpToken,
+        call_tok: ExpToken,
         rparen_hs: Option<Hideset>,
         raw_args: &MacroArgs,
-        out: &mut Vec<PpToken>,
+        out: &mut Vec<ExpToken>,
     ) {
         debug_assert!(out.is_empty());
 
@@ -262,13 +266,13 @@ impl MacroExpansionCtx {
         op: MacroToken,
         exp_frame: &mut LazyFrame,
         raw_args: &MacroArgs,
-        expanded_args: &mut [Option<Vec<PpToken>>],
-        out: &mut Vec<PpToken>,
+        expanded_args: &mut [Option<Vec<ExpToken>>],
+        out: &mut Vec<ExpToken>,
     ) {
         match op {
             MacroToken::Token(mut token) => {
                 token.span = token.span.with_parent(exp_frame.get());
-                out.push(token);
+                out.push(ExpToken::from(token));
             }
             MacroToken::RawParam(arg) => {
                 out.extend_from_slice(&raw_args[arg.idx]);
@@ -281,7 +285,12 @@ impl MacroExpansionCtx {
                 let expanded = expanded_args[arg.idx].get_or_insert_with(|| {
                     let mut src = TokenSource::new(raw.iter().copied());
                     let mut buf = Vec::new();
-                    self.expand_tokens(&mut src, &mut buf);
+                    let mut temp = Vec::new();
+                    while let Some(tok) = src.next() {
+                        if let Some(tok) = self.try_expand_token(&mut src, tok, &mut temp) {
+                            buf.push(tok);
+                        }
+                    }
                     buf
                 });
                 out.extend_from_slice(expanded);
@@ -313,7 +322,7 @@ impl MacroExpansionCtx {
 
     fn eval_defined(
         &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
         defined_token: PpToken,
     ) -> PpToken {
         let Some(first) = source.next() else {
@@ -348,7 +357,7 @@ impl MacroExpansionCtx {
                 .emit_fatal(&format!("expected identifier or `(`, found `{first}`")),
         };
 
-        let is_defined = self.macros.contains_key(&ident);
+        let is_defined = self.is_defined(ident);
 
         PpToken {
             kind: Number(if is_defined {
@@ -357,10 +366,16 @@ impl MacroExpansionCtx {
                 PpNumber::ZERO
             }),
             whitespace: defined_token.whitespace,
-            hideset: Hideset::EMPTY,
             span: defined_token.span.merge(end_span),
         }
     }
+}
+
+pub(super) fn is_builtin(name: Ident) -> bool {
+    matches!(
+        name,
+        Ident::__LINE__ | Ident::__FILE__ | Ident::__DATE__ | Ident::__TIME__ | Ident::__STDC__
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -391,7 +406,7 @@ impl MacroToken {
 
 #[derive(Debug, Default)]
 struct MacroArgs {
-    tokens: Vec<PpToken>,
+    tokens: Vec<ExpToken>,
     offsets: Vec<usize>,
 }
 
@@ -407,7 +422,7 @@ impl MacroArgs {
 }
 
 impl Index<usize> for MacroArgs {
-    type Output = [PpToken];
+    type Output = [ExpToken];
 
     fn index(&self, idx: usize) -> &Self::Output {
         &self.tokens[self.offsets[idx]..self.offsets[idx + 1]]
@@ -546,7 +561,10 @@ fn parse_macro_body(
     body.into_boxed_slice()
 }
 
-fn parse_args(iter: &mut impl Iterator<Item = PpToken>, lparen_span: Span) -> (MacroArgs, PpToken) {
+fn parse_args(
+    iter: &mut impl Iterator<Item = ExpToken>,
+    lparen_span: Span,
+) -> (MacroArgs, ExpToken) {
     let mut parens_depth = 0;
     let mut args = MacroArgs {
         tokens: Vec::new(),
@@ -603,7 +621,7 @@ fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: us
     span::exit()
 }
 
-fn stringify_tokens(tokens: &[PpToken], span: Span) -> PpToken {
+fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
     let mut bytes = Vec::new();
 
     let mut first = true;
@@ -632,25 +650,29 @@ fn stringify_tokens(tokens: &[PpToken], span: Span) -> PpToken {
         }
     }
 
-    PpToken {
-        kind: Quoted(QuotedKind::String, QuotedData::intern(&bytes)),
-        whitespace: Whitespace::None,
+    ExpToken {
+        tok: PpToken {
+            kind: Quoted(QuotedKind::String, QuotedData::intern(&bytes)),
+            whitespace: Whitespace::None,
+            span,
+        },
         hideset: Hideset::EMPTY,
-        span,
     }
 }
 
-fn paste_tokens(lhs: PpToken, rhs: PpToken, span: Span) -> PpToken {
+fn paste_tokens(lhs: ExpToken, rhs: ExpToken, span: Span) -> ExpToken {
     let Some(kind) = concat_tokens(lhs.kind, rhs.kind) else {
         span.emit_fatal(&format!(
             "pasting `{lhs}` and `{rhs}` does not give a valid preprocessing token"
         ))
     };
-    PpToken {
-        kind,
-        whitespace: lhs.whitespace,
+    ExpToken {
+        tok: PpToken {
+            kind,
+            whitespace: lhs.whitespace,
+            span,
+        },
         hideset: Hideset::EMPTY,
-        span,
     }
 }
 

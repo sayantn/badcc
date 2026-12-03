@@ -2,8 +2,6 @@ mod filestream;
 mod hideset;
 mod macros;
 
-pub use hideset::Hideset;
-
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,6 +10,7 @@ use crate::{
     HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind, Span, Whitespace,
 };
 use filestream::{FileStream, TokenSource};
+use hideset::ExpToken;
 use macros::{Macro, MacroExpansionCtx};
 
 #[derive(Debug, Clone, Copy)]
@@ -28,7 +27,7 @@ pub struct Preprocessor {
     ctx: MacroExpansionCtx,
     cond_stack: Vec<CondFrame>,
     include_dirs: Vec<PathBuf>,
-    temp: Vec<PpToken>,
+    temp: Vec<ExpToken>,
 }
 
 impl Preprocessor {
@@ -72,7 +71,7 @@ impl Preprocessor {
                 self.ctx
                     .try_expand_token(&mut self.source, token, &mut self.temp)
             {
-                out.push(emitted);
+                out.push(emitted.tok);
                 break;
             }
 
@@ -81,7 +80,7 @@ impl Preprocessor {
                     self.ctx
                         .try_expand_token(&mut self.source, token, &mut self.temp)
                 {
-                    out.push(emitted);
+                    out.push(emitted.tok);
                 }
             }
         }

@@ -2,8 +2,8 @@ use std::io;
 use std::path::Path;
 
 use crate::{
-    HeaderKind, Hideset, Ident, Location, PpNumber, PpToken, PpTokenKind, Punct, QuotedData,
-    QuotedKind, SourceFile, Span, Whitespace,
+    HeaderKind, Ident, Location, PpNumber, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind,
+    SourceFile, Span, Whitespace,
 };
 
 #[derive(Debug)]
@@ -416,7 +416,6 @@ impl Lexer {
         PpToken {
             kind,
             whitespace,
-            hideset: Hideset::EMPTY,
             span: self.token_span(),
         }
     }

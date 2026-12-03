@@ -1,5 +1,6 @@
 use std::iter::FusedIterator;
 
+use super::hideset::ExpToken;
 use crate::{Expansion, HeaderKind, Lexer, PpToken, QuotedData, Span, Whitespace};
 
 #[derive(Debug)]
@@ -93,14 +94,14 @@ impl Iterator for InLineIter<'_> {
 impl FusedIterator for InLineIter<'_> {}
 
 #[derive(Debug)]
-pub(super) struct TokenSource<I: Iterator<Item = PpToken>> {
-    stack: Vec<PpToken>,
-    peeked: Option<PpToken>,
+pub(super) struct TokenSource<I: Iterator<Item: Into<ExpToken>>> {
+    stack: Vec<ExpToken>,
+    peeked: Option<ExpToken>,
     pub(super) pending_ws: Whitespace,
     inner: I,
 }
 
-impl<I: Iterator<Item = PpToken>> TokenSource<I> {
+impl<I: Iterator<Item: Into<ExpToken>>> TokenSource<I> {
     pub(super) fn new(inner: I) -> Self {
         Self {
             stack: Vec::new(),
@@ -110,24 +111,24 @@ impl<I: Iterator<Item = PpToken>> TokenSource<I> {
         }
     }
 
-    pub(super) fn peek(&mut self) -> Option<PpToken> {
+    pub(super) fn peek(&mut self) -> Option<ExpToken> {
         if let Some(&tok) = self.stack.last() {
             return Some(tok);
         }
         if self.peeked.is_none() {
-            self.peeked = self.inner.next();
+            self.peeked = self.inner.next().map(Into::into);
         }
         self.peeked
     }
 
     pub(super) fn extend(
         &mut self,
-        iter: impl IntoIterator<Item = PpToken, IntoIter: DoubleEndedIterator>,
+        iter: impl IntoIterator<Item = ExpToken, IntoIter: DoubleEndedIterator>,
     ) {
         self.stack.extend(iter.into_iter().rev());
     }
 
-    pub(super) fn pop_macro_token(&mut self) -> Option<PpToken> {
+    pub(super) fn pop_macro_token(&mut self) -> Option<ExpToken> {
         self.stack.pop()
     }
 
@@ -150,13 +151,13 @@ impl<I: Iterator<Item = PpToken>> TokenSource<I> {
     }
 }
 
-impl<I: Iterator<Item = PpToken>> Iterator for TokenSource<I> {
-    type Item = PpToken;
+impl<I: Iterator<Item: Into<ExpToken>>> Iterator for TokenSource<I> {
+    type Item = ExpToken;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.stack
             .pop()
             .or_else(|| self.peeked.take())
-            .or_else(|| self.inner.next())
+            .or_else(|| self.inner.next().map(Into::into))
     }
 }

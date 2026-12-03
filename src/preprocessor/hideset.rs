@@ -1,14 +1,16 @@
 use std::cmp::Ordering;
+use std::fmt::{self, Display, Formatter};
+use std::ops::{Deref, DerefMut};
 
-use crate::{FastIndexSet, Ident};
+use crate::{PpToken, FastIndexSet, Ident};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Hideset(usize);
+pub(super) struct Hideset(usize);
 
 impl Hideset {
-    pub const EMPTY: Self = Self(0);
+    pub(super) const EMPTY: Self = Self(0);
 
-    pub fn is_empty(self) -> bool {
+    pub(super) fn is_empty(self) -> bool {
         self == Self::EMPTY
     }
 }
@@ -120,5 +122,40 @@ impl HidesetTable {
         }
         let (idx, _) = self.sets.insert_full(Box::from(self.scratch.as_slice()));
         Hideset(idx)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExpToken {
+    pub(super) tok: PpToken,
+    pub(super) hideset: Hideset,
+}
+
+impl From<PpToken> for ExpToken {
+    fn from(tok: PpToken) -> Self {
+        Self {
+            tok,
+            hideset: Hideset::EMPTY,
+        }
+    }
+}
+
+impl Deref for ExpToken {
+    type Target = PpToken;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tok
+    }
+}
+
+impl DerefMut for ExpToken {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tok
+    }
+}
+
+impl Display for ExpToken {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.tok, f)
     }
 }
