@@ -1,15 +1,18 @@
+mod filestream;
+mod hideset;
+mod macros;
+
+pub use hideset::Hideset;
+
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use self::filestream::{FileStream, TokenSource};
-use self::macros::{Macro, MacroExpansionCtx};
 use crate::{
     HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind, Span, Whitespace,
 };
-
-mod filestream;
-mod macros;
+use filestream::{FileStream, TokenSource};
+use macros::{Macro, MacroExpansionCtx};
 
 #[derive(Debug, Clone, Copy)]
 struct CondFrame {
@@ -153,6 +156,97 @@ impl Preprocessor {
         self.warn_trailing_tokens("undef");
     }
 
+    fn handle_ifdef(&mut self, dir_span: Span, invert: bool) {
+        let dir_name = if invert { Ident::IFNDEF } else { Ident::IFDEF };
+        let Some(name_tok) = self.source.inner_mut().next_in_line() else {
+            dir_span.emit_fatal(&format!("no macro name given in `#{dir_name}` directive"));
+        };
+        let PpTokenKind::Ident(name) = name_tok.kind else {
+            name_tok.span.emit_fatal("macro names must be identifiers");
+        };
+        self.warn_trailing_tokens(dir_name.as_str());
+
+        let cond = self.ctx.macros.contains_key(&name) ^ invert;
+        self.push_cond(dir_span, cond);
+    }
+
+    fn handle_if(&mut self, dir_span: Span) {
+        let cond = self.eval_if_line(dir_span);
+        self.push_cond(dir_span, cond);
+    }
+
+    fn handle_elif(&mut self, dir_span: Span) {
+        let Some(frame) = self
+            .cond_stack
+            .last()
+            .filter(|frame| frame.depth == self.source.inner().depth())
+        else {
+            dir_span.emit_fatal("`#elif` without `#if`");
+        };
+        if frame.seen_else {
+            dir_span.emit_fatal("`#elif` after `#else`");
+        }
+        // Active code guarantees an earlier branch was already taken.
+        debug_assert!(frame.branch_taken);
+
+        self.source.inner_mut().current_mut().skip_line();
+        self.skip_inactive_branch();
+    }
+
+    fn handle_else(&mut self, dir_span: Span) {
+        let Some(frame) = self
+            .cond_stack
+            .last_mut()
+            .filter(|frame| frame.depth == self.source.inner().depth())
+        else {
+            dir_span.emit_fatal("`#else` without `#if`");
+        };
+        if frame.seen_else {
+            dir_span.emit_fatal("`#else` after `#else`");
+        }
+        frame.seen_else = true;
+
+        self.warn_trailing_tokens("else");
+        self.skip_inactive_branch();
+    }
+
+    fn handle_endif(&mut self, dir_span: Span) {
+        if self
+            .cond_stack
+            .pop()
+            .is_none_or(|frame| frame.depth != self.source.inner().depth())
+        {
+            dir_span.emit_fatal("`#endif` without `#if`");
+        }
+        self.warn_trailing_tokens("endif");
+    }
+
+    fn push_cond(&mut self, span: Span, cond: bool) {
+        let depth = self.source.inner().depth();
+        self.cond_stack.push(CondFrame {
+            span,
+            depth,
+            branch_taken: cond,
+            seen_else: false,
+        });
+        if !cond {
+            self.skip_inactive_branch();
+        }
+    }
+
+    fn eval_if_line(&mut self, dir_span: Span) -> bool {
+        let mut expr_tokens = Vec::new();
+
+        self.ctx.expand_if_tokens(
+            &mut TokenSource::new(self.source.inner_mut().in_line()),
+            &mut expr_tokens,
+        );
+
+        let _ = (expr_tokens, dir_span);
+
+        todo!()
+    }
+
     fn skip_inactive_branch(&mut self) {
         let mut nest = 0usize;
 
@@ -211,95 +305,33 @@ impl Preprocessor {
         }
     }
 
-    fn push_cond(&mut self, span: Span, cond: bool) {
-        let depth = self.source.inner().depth();
-        self.cond_stack.push(CondFrame {
-            span,
-            depth,
-            branch_taken: cond,
-            seen_else: false,
-        });
-        if !cond {
-            self.skip_inactive_branch();
+    fn handle_include(&mut self, dir_span: Span) {
+        const MAX_INCLUDE_DEPTH: usize = 200;
+
+        let (kind, name, header_span) =
+            if let Some((kind, name, span)) = self.source.inner_mut().next_header_name() {
+                self.warn_trailing_tokens("include");
+                (kind, name, span)
+            } else {
+                let mut tokens = Vec::new();
+                self.ctx.expand_tokens(
+                    &mut TokenSource::new(self.source.inner_mut().in_line()),
+                    &mut tokens,
+                );
+                parse_expanded_include(&tokens, dir_span)
+            };
+
+        if name == QuotedData::EMPTY {
+            header_span.emit_fatal("empty filename in `#include`");
         }
-    }
 
-    fn handle_ifdef(&mut self, dir_span: Span, invert: bool) {
-        let dir_name = if invert { Ident::IFNDEF } else { Ident::IFDEF };
-        let Some(name_tok) = self.source.inner_mut().next_in_line() else {
-            dir_span.emit_fatal(&format!("no macro name given in `#{dir_name}` directive"));
-        };
-        let PpTokenKind::Ident(name) = name_tok.kind else {
-            name_tok.span.emit_fatal("macro names must be identifiers");
-        };
-        self.warn_trailing_tokens(dir_name.as_str());
-
-        let cond = self.ctx.macros.contains_key(&name) ^ invert;
-        self.push_cond(dir_span, cond);
-    }
-
-    fn eval_if_line(&mut self, dir_span: Span) -> bool {
-        let mut expr_tokens = Vec::new();
-
-        self.ctx.expand_if_tokens(
-            &mut TokenSource::new(self.source.inner_mut().in_line()),
-            &mut expr_tokens,
-        );
-
-        let _ = (expr_tokens, dir_span);
-
-        todo!()
-    }
-
-    fn handle_if(&mut self, dir_span: Span) {
-        let cond = self.eval_if_line(dir_span);
-        self.push_cond(dir_span, cond);
-    }
-
-    fn handle_elif(&mut self, dir_span: Span) {
-        let Some(frame) = self
-            .cond_stack
-            .last()
-            .filter(|frame| frame.depth == self.source.inner().depth())
-        else {
-            dir_span.emit_fatal("`#elif` without `#if`");
-        };
-        if frame.seen_else {
-            dir_span.emit_fatal("`#elif` after `#else`");
+        let include_site = dir_span.merge(header_span);
+        if self.source.inner().depth() >= MAX_INCLUDE_DEPTH {
+            include_site.emit_fatal("#include nested too deeply");
         }
-        // Active code guarantees an earlier branch was already taken.
-        debug_assert!(frame.branch_taken);
 
-        self.source.inner_mut().current_mut().skip_line();
-        self.skip_inactive_branch();
-    }
-
-    fn handle_else(&mut self, dir_span: Span) {
-        let Some(frame) = self
-            .cond_stack
-            .last_mut()
-            .filter(|frame| frame.depth == self.source.inner().depth())
-        else {
-            dir_span.emit_fatal("`#else` without `#if`");
-        };
-        if frame.seen_else {
-            dir_span.emit_fatal("`#else` after `#else`");
-        }
-        frame.seen_else = true;
-
-        self.warn_trailing_tokens("else");
-        self.skip_inactive_branch();
-    }
-
-    fn handle_endif(&mut self, dir_span: Span) {
-        if self
-            .cond_stack
-            .pop()
-            .is_none_or(|frame| frame.depth != self.source.inner().depth())
-        {
-            dir_span.emit_fatal("`#endif` without `#if`");
-        }
-        self.warn_trailing_tokens("endif");
+        let lexer = self.resolve_include(kind, name, include_site);
+        self.source.inner_mut().push(lexer, include_site);
     }
 
     fn resolve_include(&self, kind: HeaderKind, name: QuotedData, include_site: Span) -> Lexer {
@@ -328,35 +360,6 @@ impl Preprocessor {
         }
 
         include_site.emit_fatal(&format!("`{path_str}`: file not found"))
-    }
-
-    fn handle_include(&mut self, dir_span: Span) {
-        const MAX_INCLUDE_DEPTH: usize = 200;
-
-        let (kind, name, header_span) =
-            if let Some((kind, name, span)) = self.source.inner_mut().next_header_name() {
-                self.warn_trailing_tokens("include");
-                (kind, name, span)
-            } else {
-                let mut tokens = Vec::new();
-                self.ctx.expand_tokens(
-                    &mut TokenSource::new(self.source.inner_mut().in_line()),
-                    &mut tokens,
-                );
-                parse_expanded_include(&tokens, dir_span)
-            };
-
-        if name == QuotedData::EMPTY {
-            header_span.emit_fatal("empty filename in `#include`");
-        }
-
-        let include_site = dir_span.merge(header_span);
-        if self.source.inner().depth() >= MAX_INCLUDE_DEPTH {
-            include_site.emit_fatal("#include nested too deeply");
-        }
-
-        let lexer = self.resolve_include(kind, name, include_site);
-        self.source.inner_mut().push(lexer, include_site);
     }
 
     fn handle_error(&mut self, dir_span: Span) {

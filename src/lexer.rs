@@ -6,21 +6,6 @@ use crate::{
     QuotedKind, SourceFile, Span, Whitespace,
 };
 
-fn trigraph(byte: u8) -> Option<u8> {
-    Some(match byte {
-        b'<' => b'{',
-        b'>' => b'}',
-        b'(' => b'[',
-        b')' => b']',
-        b'=' => b'#',
-        b'/' => b'\\',
-        b'\'' => b'^',
-        b'!' => b'|',
-        b'-' => b'~',
-        _ => return None,
-    })
-}
-
 #[derive(Debug)]
 pub struct Lexer {
     bytes: &'static [u8],
@@ -222,6 +207,45 @@ impl Lexer {
             "missing terminating `{}` character",
             terminator as char
         ));
+    }
+
+    /// Skips tokens in an inactive `#if` branch until the next `#` at the start of a
+    /// logical line, returning its `Span` (or `None` at EOF).
+    pub fn skip_to_next_directive(&mut self) -> Option<Span> {
+        loop {
+            if self.at_bol {
+                let (b, start, end, skipped) = self.read_at(self.offset)?;
+                match b {
+                    b'\n' => self.advance(end, skipped + 1),
+                    b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.advance(end, skipped),
+                    b'/' if let Some((b'*', _, end2, skipped2)) = self.read_at(end) => {
+                        self.start_offset = start;
+                        self.start_line = self.line + skipped;
+                        self.advance(end2, skipped + skipped2);
+                        self.block_comment();
+                    }
+                    b'#' => {
+                        self.start_offset = start;
+                        self.start_line = self.line + skipped;
+                        self.advance(end, skipped);
+                        self.at_bol = false;
+                        // `##` at BOL is not a directive.
+                        if !self.eat(b'#') {
+                            return Some(self.token_span());
+                        }
+                    }
+                    _ => self.at_bol = false,
+                }
+            } else {
+                self.skip_inactive_line()?;
+            }
+        }
+    }
+
+    pub fn skip_line(&mut self) {
+        if !self.at_bol {
+            self.skip_inactive_line();
+        }
     }
 
     fn lex(&mut self, whitespace: Whitespace) -> Option<PpToken> {
@@ -642,39 +666,6 @@ impl Lexer {
             .emit_fatal(&format!("unterminated {} literal", kind.desc()))
     }
 
-    /// Skips tokens in an inactive `#if` branch until the next `#` at the start of a
-    /// logical line, returning its `Span` (or `None` at EOF).
-    pub fn skip_to_next_directive(&mut self) -> Option<Span> {
-        loop {
-            if self.at_bol {
-                let (b, start, end, skipped) = self.read_at(self.offset)?;
-                match b {
-                    b'\n' => self.advance(end, skipped + 1),
-                    b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.advance(end, skipped),
-                    b'/' if let Some((b'*', _, end2, skipped2)) = self.read_at(end) => {
-                        self.start_offset = start;
-                        self.start_line = self.line + skipped;
-                        self.advance(end2, skipped + skipped2);
-                        self.block_comment();
-                    }
-                    b'#' => {
-                        self.start_offset = start;
-                        self.start_line = self.line + skipped;
-                        self.advance(end, skipped);
-                        self.at_bol = false;
-                        // `##` at BOL is not a directive.
-                        if !self.eat(b'#') {
-                            return Some(self.token_span());
-                        }
-                    }
-                    _ => self.at_bol = false,
-                }
-            } else {
-                self.skip_inactive_line()?;
-            }
-        }
-    }
-
     fn skip_inactive_line(&mut self) -> Option<()> {
         loop {
             while let Some(&b) = self.bytes.get(self.offset) {
@@ -733,10 +724,19 @@ impl Lexer {
         self.token_span()
             .emit_fatal(&format!("unterminated {} literal", kind.desc()))
     }
+}
 
-    pub fn skip_line(&mut self) {
-        if !self.at_bol {
-            self.skip_inactive_line();
-        }
-    }
+fn trigraph(byte: u8) -> Option<u8> {
+    Some(match byte {
+        b'<' => b'{',
+        b'>' => b'}',
+        b'(' => b'[',
+        b')' => b']',
+        b'=' => b'#',
+        b'/' => b'\\',
+        b'\'' => b'^',
+        b'!' => b'|',
+        b'-' => b'~',
+        _ => return None,
+    })
 }

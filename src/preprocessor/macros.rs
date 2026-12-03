@@ -6,12 +6,362 @@ use hashbrown::HashMap;
 use jiff::ZonedDateTime;
 
 use super::filestream::TokenSource;
+use super::hideset::HidesetTable;
 use crate::{
-    Expansion, Hideset, HidesetTable, Ident, PpNumber, PpToken,
+    Expansion, Hideset, Ident, PpNumber, PpToken,
     PpTokenKind::{self, *},
     Punct::*,
     QuotedData, QuotedKind, Span, Whitespace, span,
 };
+
+#[derive(Debug, Clone)]
+pub(super) struct Macro {
+    num_params: Option<usize>,
+    body: Box<[MacroToken]>,
+    pub(super) span: Span,
+}
+
+impl Macro {
+    pub(super) fn parse(stream: &mut impl Iterator<Item = PpToken>, span: Span) -> Self {
+        let Some(next_token) = stream.next() else {
+            return Self {
+                num_params: None,
+                body: Box::default(),
+                span,
+            };
+        };
+
+        if next_token.kind == Punct(LParen) && !next_token.whitespace.is_space() {
+            let params = parse_macro_params(stream, next_token.span);
+            let body = parse_macro_body(stream, Some(&params));
+
+            return Self {
+                num_params: Some(params.len()),
+                body,
+                span,
+            };
+        }
+
+        if !next_token.whitespace.is_space() {
+            span.emit_warn("missing whitespace after the macro name");
+        }
+
+        let body = parse_macro_body(&mut iter::once(next_token).chain(stream), None);
+
+        Self {
+            num_params: None,
+            body,
+            span,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct MacroExpansionCtx {
+    pub(super) macros: HashMap<Ident, Macro>,
+    hidesets: RefCell<HidesetTable>,
+    date: QuotedData,
+    time: QuotedData,
+}
+
+impl MacroExpansionCtx {
+    pub(super) fn new() -> Self {
+        let now = ZonedDateTime::now();
+        Self {
+            macros: HashMap::new(),
+            hidesets: RefCell::new(HidesetTable::new()),
+            date: QuotedData::intern(now.strftime("%b %e %Y").to_string().as_bytes()),
+            time: QuotedData::intern(now.strftime("%H:%M:%S").to_string().as_bytes()),
+        }
+    }
+
+    /// Attempts to expand a single already-popped token.
+    /// Returns `None` if it expanded (pushing its replacement onto `source.stack`),
+    /// or `Some(token)` if it should be emitted as-is.
+    pub(super) fn try_expand_token(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        mut token: PpToken,
+        temp: &mut Vec<PpToken>,
+    ) -> Option<PpToken> {
+        token.whitespace |= source.pending_ws.take();
+
+        if let Ident(name) = token.kind
+            && let Some(macro_) = self.macros.get(&name)
+            && !self.is_hidden(token.hideset, name)
+        {
+            let (args, rparen_hs) = if let Some(num_params) = macro_.num_params {
+                let Some(lparen) = source.peek().filter(|t| t.kind == Punct(LParen)) else {
+                    return Some(token);
+                };
+                source.next(); // consume `(`
+
+                let (mut args, rparen) = parse_args(source, lparen.span);
+                token.span = token.span.merge(rparen.span);
+
+                if num_params == 0 && args.len() == 1 && args[0].is_empty() {
+                    args.clear();
+                }
+                check_arity(name, macro_.span, token.span, num_params, args.len());
+
+                (args, Some(rparen.hideset))
+            } else {
+                (MacroArgs::default(), None)
+            };
+
+            self.expand(macro_, name, token, rparen_hs, &args, temp);
+
+            if temp.is_empty() {
+                source.pending_ws = token.whitespace & Whitespace::Space;
+            } else {
+                source.extend(temp.drain(..));
+            }
+            return None;
+        }
+
+        if let Ident(name) = token.kind
+            && let Some(kind) = self.expand_builtin(name, token.span)
+        {
+            token.kind = kind;
+            token.hideset = Hideset::EMPTY;
+        }
+
+        Some(token)
+    }
+
+    pub(super) fn expand_tokens(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        out: &mut Vec<PpToken>,
+    ) {
+        let mut temp = Vec::new();
+        while let Some(token) = source.next() {
+            if let Some(token) = self.try_expand_token(source, token, &mut temp) {
+                out.push(token);
+            }
+        }
+    }
+
+    pub(super) fn expand_if_tokens(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        out: &mut Vec<PpToken>,
+    ) {
+        let mut temp = Vec::new();
+        while let Some(token) = source.next() {
+            let Some(token) = self.try_expand_token(source, token, &mut temp) else {
+                continue;
+            };
+            if token.kind == Ident(Ident::DEFINED) {
+                out.push(self.eval_defined(source, token));
+            } else {
+                out.push(token);
+            }
+        }
+    }
+
+    fn is_hidden(&self, hs: Hideset, name: Ident) -> bool {
+        !hs.is_empty() && self.hidesets.borrow().contains(hs, name)
+    }
+
+    fn expand(
+        &self,
+        macro_: &Macro,
+        name: Ident,
+        call_tok: PpToken,
+        rparen_hs: Option<Hideset>,
+        raw_args: &MacroArgs,
+        out: &mut Vec<PpToken>,
+    ) {
+        debug_assert!(out.is_empty());
+
+        if macro_.body.is_empty() {
+            return;
+        }
+
+        let mut exp_frame = LazyFrame::new(name, call_tok.span);
+        let mut expanded_args = vec![None; raw_args.len()];
+
+        let mut i = 0;
+        let mut pending_ws = Whitespace::None;
+
+        while i < macro_.body.len() {
+            let chain_start = out.len();
+            let first_op = macro_.body[i];
+            let first_ws = first_op.whitespace() | pending_ws.take();
+            i += 1;
+
+            self.push_operand(first_op, &mut exp_frame, raw_args, &mut expanded_args, out);
+            if out.len() > chain_start {
+                out[chain_start].whitespace = first_ws;
+            }
+
+            while let Some(&MacroToken::Paste(paste_span)) = macro_.body.get(i) {
+                i += 1;
+
+                let rhs_op = macro_.body[i];
+                i += 1;
+
+                let rhs_start = out.len();
+                self.push_operand(rhs_op, &mut exp_frame, raw_args, &mut expanded_args, out);
+
+                if out.len() == rhs_start {
+                    continue;
+                }
+
+                if rhs_start == chain_start {
+                    out[chain_start].whitespace = first_ws;
+                } else {
+                    let lhs = out[rhs_start - 1];
+                    let rhs = out[rhs_start];
+                    let span = paste_span.enter_paste(lhs.span, rhs.span, exp_frame.get());
+                    out[rhs_start - 1] = paste_tokens(lhs, rhs, span);
+                    out.remove(rhs_start);
+                }
+            }
+
+            if out.len() == chain_start {
+                pending_ws = first_ws & Whitespace::Space;
+            }
+        }
+
+        if out.is_empty() {
+            return;
+        }
+
+        out[0].whitespace = call_tok.whitespace;
+
+        if !out
+            .iter()
+            .any(|t| matches!(t.kind, Ident(_) | Punct(RParen)))
+        {
+            return;
+        }
+
+        let mut hidesets = self.hidesets.borrow_mut();
+
+        let base_hs = match rparen_hs {
+            Some(rhs) => hidesets.intersection(call_tok.hideset, rhs),
+            None => call_tok.hideset,
+        };
+        let hs_new = hidesets.insert(base_hs, name);
+
+        for tok in out.iter_mut() {
+            if matches!(tok.kind, Ident(_) | Punct(RParen)) {
+                tok.hideset = if rparen_hs.is_some() {
+                    hidesets.union(tok.hideset, hs_new)
+                } else {
+                    hs_new
+                };
+            }
+        }
+    }
+
+    fn push_operand(
+        &self,
+        op: MacroToken,
+        exp_frame: &mut LazyFrame,
+        raw_args: &MacroArgs,
+        expanded_args: &mut [Option<Vec<PpToken>>],
+        out: &mut Vec<PpToken>,
+    ) {
+        match op {
+            MacroToken::Token(mut token) => {
+                token.span = token.span.with_parent(exp_frame.get());
+                out.push(token);
+            }
+            MacroToken::RawParam(arg) => {
+                out.extend_from_slice(&raw_args[arg.idx]);
+            }
+            MacroToken::Param(arg) => {
+                let raw = &raw_args[arg.idx];
+                if raw.is_empty() {
+                    return;
+                }
+                let expanded = expanded_args[arg.idx].get_or_insert_with(|| {
+                    let mut src = TokenSource::new(raw.iter().copied());
+                    let mut buf = Vec::new();
+                    self.expand_tokens(&mut src, &mut buf);
+                    buf
+                });
+                out.extend_from_slice(expanded);
+            }
+            MacroToken::Stringify(arg) => {
+                let raw = &raw_args[arg.idx];
+                let arg_span = match raw {
+                    [] => None,
+                    [only] => Some(only.span),
+                    [first, .., last] => Some(first.span.merge(last.span)),
+                };
+                let span = arg.span.enter_stringify(arg_span, exp_frame.get());
+                out.push(stringify_tokens(raw, span));
+            }
+            MacroToken::Paste(_) => unreachable!(),
+        }
+    }
+
+    fn expand_builtin(&self, name: Ident, span: Span) -> Option<PpTokenKind> {
+        Some(match name {
+            Ident::__LINE__ => Number(PpNumber::intern(&span.root().line().to_string())),
+            Ident::__FILE__ => Quoted(QuotedKind::String, span.root().file()),
+            Ident::__DATE__ => Quoted(QuotedKind::String, self.date),
+            Ident::__TIME__ => Quoted(QuotedKind::String, self.time),
+            Ident::__STDC__ => Number(PpNumber::ONE),
+            _ => return None,
+        })
+    }
+
+    fn eval_defined(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
+        defined_token: PpToken,
+    ) -> PpToken {
+        let Some(first) = source.next() else {
+            defined_token
+                .span
+                .emit_fatal("operator `defined` requires an identifier")
+        };
+
+        let (ident, end_span) = match first.kind {
+            Ident(ident) => (ident, first.span),
+            Punct(LParen) => {
+                let Some(token) = source.next() else {
+                    first.span.emit_fatal("expected identifier after `(`")
+                };
+                let Ident(ident) = token.kind else {
+                    token
+                        .span
+                        .emit_fatal(&format!("expected identifier, found `{token}`"))
+                };
+                let Some(rparen) = source.next() else {
+                    first.span.emit_fatal("missing `)` after `defined`")
+                };
+                if rparen.kind != Punct(RParen) {
+                    rparen
+                        .span
+                        .emit_fatal(&format!("expected `)`, found `{rparen}`"))
+                }
+                (ident, rparen.span)
+            }
+            _ => first
+                .span
+                .emit_fatal(&format!("expected identifier or `(`, found `{first}`")),
+        };
+
+        let is_defined = self.macros.contains_key(&ident);
+
+        PpToken {
+            kind: Number(if is_defined {
+                PpNumber::ONE
+            } else {
+                PpNumber::ZERO
+            }),
+            whitespace: defined_token.whitespace,
+            hideset: Hideset::EMPTY,
+            span: defined_token.span.merge(end_span),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct MacroParam {
@@ -84,13 +434,6 @@ impl LazyFrame {
             .frame
             .get_or_insert_with(|| self.call_site.enter_macro(self.name))
     }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct Macro {
-    num_params: Option<usize>,
-    body: Box<[MacroToken]>,
-    pub(super) span: Span,
 }
 
 fn parse_macro_params(
@@ -258,348 +601,6 @@ fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: us
     }
     def_span.emit_note(&format!("macro `{name}` defined here"));
     span::exit()
-}
-
-#[derive(Debug)]
-pub(super) struct MacroExpansionCtx {
-    pub(super) macros: HashMap<Ident, Macro>,
-    hidesets: RefCell<HidesetTable>,
-    date: QuotedData,
-    time: QuotedData,
-}
-
-impl Macro {
-    pub(super) fn parse(stream: &mut impl Iterator<Item = PpToken>, span: Span) -> Self {
-        let Some(next_token) = stream.next() else {
-            return Self {
-                num_params: None,
-                body: Box::default(),
-                span,
-            };
-        };
-
-        if next_token.kind == Punct(LParen) && !next_token.whitespace.is_space() {
-            let params = parse_macro_params(stream, next_token.span);
-            let body = parse_macro_body(stream, Some(&params));
-
-            return Self {
-                num_params: Some(params.len()),
-                body,
-                span,
-            };
-        }
-
-        if !next_token.whitespace.is_space() {
-            span.emit_warn("missing whitespace after the macro name");
-        }
-
-        let body = parse_macro_body(&mut iter::once(next_token).chain(stream), None);
-
-        Self {
-            num_params: None,
-            body,
-            span,
-        }
-    }
-}
-
-impl MacroExpansionCtx {
-    pub(super) fn new() -> Self {
-        let now = ZonedDateTime::now();
-        Self {
-            macros: HashMap::new(),
-            hidesets: RefCell::new(HidesetTable::new()),
-            date: QuotedData::intern(now.strftime("%b %e %Y").to_string().as_bytes()),
-            time: QuotedData::intern(now.strftime("%H:%M:%S").to_string().as_bytes()),
-        }
-    }
-
-    fn is_hidden(&self, hs: Hideset, name: Ident) -> bool {
-        !hs.is_empty() && self.hidesets.borrow().contains(hs, name)
-    }
-
-    fn expand(
-        &self,
-        macro_: &Macro,
-        name: Ident,
-        call_tok: PpToken,
-        rparen_hs: Option<Hideset>,
-        raw_args: &MacroArgs,
-        out: &mut Vec<PpToken>,
-    ) {
-        debug_assert!(out.is_empty());
-
-        if macro_.body.is_empty() {
-            return;
-        }
-
-        let mut exp_frame = LazyFrame::new(name, call_tok.span);
-        let mut expanded_args = vec![None; raw_args.len()];
-
-        let mut i = 0;
-        let mut pending_ws = Whitespace::None;
-
-        while i < macro_.body.len() {
-            let chain_start = out.len();
-            let first_op = macro_.body[i];
-            let first_ws = first_op.whitespace() | pending_ws.take();
-            i += 1;
-
-            self.push_operand(first_op, &mut exp_frame, raw_args, &mut expanded_args, out);
-            if out.len() > chain_start {
-                out[chain_start].whitespace = first_ws;
-            }
-
-            while let Some(&MacroToken::Paste(paste_span)) = macro_.body.get(i) {
-                i += 1;
-
-                let rhs_op = macro_.body[i];
-                i += 1;
-
-                let rhs_start = out.len();
-                self.push_operand(rhs_op, &mut exp_frame, raw_args, &mut expanded_args, out);
-
-                if out.len() == rhs_start {
-                    continue;
-                }
-
-                if rhs_start == chain_start {
-                    out[chain_start].whitespace = first_ws;
-                } else {
-                    let lhs = out[rhs_start - 1];
-                    let rhs = out[rhs_start];
-                    let span = paste_span.enter_paste(lhs.span, rhs.span, exp_frame.get());
-                    out[rhs_start - 1] = paste_tokens(lhs, rhs, span);
-                    out.remove(rhs_start);
-                }
-            }
-
-            if out.len() == chain_start {
-                pending_ws = first_ws & Whitespace::Space;
-            }
-        }
-
-        if out.is_empty() {
-            return;
-        }
-
-        out[0].whitespace = call_tok.whitespace;
-
-        if !out
-            .iter()
-            .any(|t| matches!(t.kind, Ident(_) | Punct(RParen)))
-        {
-            return;
-        }
-
-        let mut hidesets = self.hidesets.borrow_mut();
-
-        let base_hs = match rparen_hs {
-            Some(rhs) => hidesets.intersection(call_tok.hideset, rhs),
-            None => call_tok.hideset,
-        };
-        let hs_new = hidesets.insert(base_hs, name);
-
-        for tok in out.iter_mut() {
-            if matches!(tok.kind, Ident(_) | Punct(RParen)) {
-                tok.hideset = if rparen_hs.is_some() {
-                    hidesets.union(tok.hideset, hs_new)
-                } else {
-                    hs_new
-                };
-            }
-        }
-    }
-
-    fn push_operand(
-        &self,
-        op: MacroToken,
-        exp_frame: &mut LazyFrame,
-        raw_args: &MacroArgs,
-        expanded_args: &mut [Option<Vec<PpToken>>],
-        out: &mut Vec<PpToken>,
-    ) {
-        match op {
-            MacroToken::Token(mut token) => {
-                token.span = token.span.with_parent(exp_frame.get());
-                out.push(token);
-            }
-            MacroToken::RawParam(arg) => {
-                out.extend_from_slice(&raw_args[arg.idx]);
-            }
-            MacroToken::Param(arg) => {
-                let raw = &raw_args[arg.idx];
-                if raw.is_empty() {
-                    return;
-                }
-                let expanded = expanded_args[arg.idx].get_or_insert_with(|| {
-                    let mut src = TokenSource::new(raw.iter().copied());
-                    let mut buf = Vec::new();
-                    self.expand_tokens(&mut src, &mut buf);
-                    buf
-                });
-                out.extend_from_slice(expanded);
-            }
-            MacroToken::Stringify(arg) => {
-                let raw = &raw_args[arg.idx];
-                let arg_span = match raw {
-                    [] => None,
-                    [only] => Some(only.span),
-                    [first, .., last] => Some(first.span.merge(last.span)),
-                };
-                let span = arg.span.enter_stringify(arg_span, exp_frame.get());
-                out.push(stringify_tokens(raw, span));
-            }
-            MacroToken::Paste(_) => unreachable!(),
-        }
-    }
-
-    fn expand_builtin(&self, name: Ident, span: Span) -> Option<PpTokenKind> {
-        Some(match name {
-            Ident::__LINE__ => Number(PpNumber::intern(&span.root().line().to_string())),
-            Ident::__FILE__ => Quoted(QuotedKind::String, span.root().file()),
-            Ident::__DATE__ => Quoted(QuotedKind::String, self.date),
-            Ident::__TIME__ => Quoted(QuotedKind::String, self.time),
-            Ident::__STDC__ => Number(PpNumber::ONE),
-            _ => return None,
-        })
-    }
-
-    /// Attempts to expand a single already-popped token.
-    /// Returns `None` if it expanded (pushing its replacement onto `source.stack`),
-    /// or `Some(token)` if it should be emitted as-is.
-    pub(super) fn try_expand_token(
-        &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
-        mut token: PpToken,
-        temp: &mut Vec<PpToken>,
-    ) -> Option<PpToken> {
-        token.whitespace |= source.pending_ws.take();
-
-        if let Ident(name) = token.kind
-            && let Some(macro_) = self.macros.get(&name)
-            && !self.is_hidden(token.hideset, name)
-        {
-            let (args, rparen_hs) = if let Some(num_params) = macro_.num_params {
-                let Some(lparen) = source.peek().filter(|t| t.kind == Punct(LParen)) else {
-                    return Some(token);
-                };
-                source.next(); // consume `(`
-
-                let (mut args, rparen) = parse_args(source, lparen.span);
-                token.span = token.span.merge(rparen.span);
-
-                if num_params == 0 && args.len() == 1 && args[0].is_empty() {
-                    args.clear();
-                }
-                check_arity(name, macro_.span, token.span, num_params, args.len());
-
-                (args, Some(rparen.hideset))
-            } else {
-                (MacroArgs::default(), None)
-            };
-
-            self.expand(macro_, name, token, rparen_hs, &args, temp);
-
-            if temp.is_empty() {
-                source.pending_ws = token.whitespace & Whitespace::Space;
-            } else {
-                source.extend(temp.drain(..));
-            }
-            return None;
-        }
-
-        if let Ident(name) = token.kind
-            && let Some(kind) = self.expand_builtin(name, token.span)
-        {
-            token.kind = kind;
-            token.hideset = Hideset::EMPTY;
-        }
-
-        Some(token)
-    }
-
-    pub(super) fn expand_tokens(
-        &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
-        out: &mut Vec<PpToken>,
-    ) {
-        let mut temp = Vec::new();
-        while let Some(token) = source.next() {
-            if let Some(token) = self.try_expand_token(source, token, &mut temp) {
-                out.push(token);
-            }
-        }
-    }
-
-    pub(super) fn expand_if_tokens(
-        &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
-        out: &mut Vec<PpToken>,
-    ) {
-        let mut temp = Vec::new();
-        while let Some(token) = source.next() {
-            let Some(token) = self.try_expand_token(source, token, &mut temp) else {
-                continue;
-            };
-            if token.kind == Ident(Ident::DEFINED) {
-                out.push(self.eval_defined(source, token));
-            } else {
-                out.push(token);
-            }
-        }
-    }
-
-    fn eval_defined(
-        &self,
-        source: &mut TokenSource<impl Iterator<Item = PpToken>>,
-        defined_token: PpToken,
-    ) -> PpToken {
-        let Some(first) = source.next() else {
-            defined_token
-                .span
-                .emit_fatal("operator `defined` requires an identifier")
-        };
-
-        let (ident, end_span) = match first.kind {
-            Ident(ident) => (ident, first.span),
-            Punct(LParen) => {
-                let Some(token) = source.next() else {
-                    first.span.emit_fatal("expected identifier after `(`")
-                };
-                let Ident(ident) = token.kind else {
-                    token
-                        .span
-                        .emit_fatal(&format!("expected identifier, found `{token}`"))
-                };
-                let Some(rparen) = source.next() else {
-                    first.span.emit_fatal("missing `)` after `defined`")
-                };
-                if rparen.kind != Punct(RParen) {
-                    rparen
-                        .span
-                        .emit_fatal(&format!("expected `)`, found `{rparen}`"))
-                }
-                (ident, rparen.span)
-            }
-            _ => first
-                .span
-                .emit_fatal(&format!("expected identifier or `(`, found `{first}`")),
-        };
-
-        let is_defined = self.macros.contains_key(&ident);
-
-        PpToken {
-            kind: Number(if is_defined {
-                PpNumber::ONE
-            } else {
-                PpNumber::ZERO
-            }),
-            whitespace: defined_token.whitespace,
-            hideset: Hideset::EMPTY,
-            span: defined_token.span.merge(end_span),
-        }
-    }
 }
 
 fn stringify_tokens(tokens: &[PpToken], span: Span) -> PpToken {
