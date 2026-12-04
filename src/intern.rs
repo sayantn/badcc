@@ -16,7 +16,7 @@ impl Interner {
         Self {
             idents: FastIndexSet::from_iter(PREINTERNED_IDENTS.iter().copied()),
             numbers: FastIndexSet::from_iter(PREINTERNED_NUMBERS.iter().copied()),
-            quoted: FastIndexSet::from_iter([b"".as_slice()]),
+            quoted: FastIndexSet::from_iter(PREINTERNED_QUOTED.iter().copied()),
         }
     }
 
@@ -118,8 +118,6 @@ impl Display for PpNumber {
 pub struct QuotedData(usize, PhantomData<*const ()>);
 
 impl QuotedData {
-    pub const EMPTY: Self = Self(0, PhantomData);
-
     pub fn intern(bytes: &[u8]) -> Self {
         let idx = INTERNER.with_borrow_mut(|i| Interner::intern_bytes(&mut i.quoted, bytes));
         Self(idx, PhantomData)
@@ -142,8 +140,8 @@ impl Debug for QuotedData {
 }
 
 macro_rules! preintern {
-    ($($const_name:ident = $ty:ident { $($name:ident => $str:literal),* $(,)? })*) => {$(
-        const $const_name: &[&str] = &[$($str,)*];
+    ($($const_name:ident = $ty:ident ($wrapped:ty) { $($name:ident => $str:literal),* $(,)? })*) => {$(
+        const $const_name: &[$wrapped] = &[$($str,)*];
 
         impl $ty {
             preintern!(@consts 0usize, $($name),*);
@@ -157,7 +155,7 @@ macro_rules! preintern {
 }
 
 preintern! {
-    PREINTERNED_IDENTS = Ident {
+    PREINTERNED_IDENTS = Ident(&str) {
         // --- C89 Keywords (indices 0..32) ---
         AUTO     => "auto",
         BREAK    => "break",
@@ -216,9 +214,12 @@ preintern! {
         MAIN     => "main",
     }
 
-    PREINTERNED_NUMBERS = PpNumber {
-    // --- Common Preprocessing Numbers ---
+    PREINTERNED_NUMBERS = PpNumber(&str) {
         ZERO  => "0",
         ONE   => "1",
+    }
+
+    PREINTERNED_QUOTED = QuotedData(&[u8]) {
+        EMPTY => b"",
     }
 }

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::iter::FusedIterator;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::{fs, io, iter, ptr};
 
@@ -27,7 +28,7 @@ struct SourceFileData {
 }
 
 #[derive(Clone, Copy)]
-pub struct SourceFile(&'static SourceFileData);
+pub struct SourceFile(&'static SourceFileData, PhantomData<*const ()>);
 
 thread_local! {
     static FILE_CACHE: RefCell<HashMap<PathBuf, SourceFile>> = RefCell::default();
@@ -64,7 +65,7 @@ impl SourceFile {
             line_starts,
         }));
 
-        Self(data)
+        Self(data, PhantomData)
     }
 
     pub fn path(self) -> &'static Path {
