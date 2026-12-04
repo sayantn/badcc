@@ -1,5 +1,8 @@
+use std::cell::RefCell;
+use std::io::{self, BufWriter, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::LazyLock;
-use std::{env, io};
+use std::{env, mem};
 
 use anstyle::{AnsiColor, Color, Style};
 use terminal_size::Width;
@@ -8,7 +11,7 @@ use unicode_width::UnicodeWidthChar;
 use super::{Expansion, ExpansionData, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Level {
+pub enum Level {
     Error,
     Warning,
     Note,
@@ -36,9 +39,261 @@ impl Level {
     }
 }
 
-pub(super) fn emit_msg(span: Span, message: &str, level: Level) {
-    let max_width = *TERMINAL_WIDTH;
-    emit_single(span, message, level, max_width);
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub span: Span,
+    pub level: Level,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Diagnostics {
+    items: Vec<Diagnostic>,
+    errors: usize,
+    warnings: usize,
+}
+
+impl Diagnostics {
+    pub fn items(&self) -> &[Diagnostic] {
+        &self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.errors
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.warnings
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.errors > 0
+    }
+
+    fn push(&mut self, diag: Diagnostic) {
+        match diag.level {
+            Level::Error => self.errors += 1,
+            Level::Warning => self.warnings += 1,
+            Level::Note => {}
+        }
+        self.items.push(diag);
+    }
+
+    /// Renders all accumulated diagnostics and an optional summary line into `out`.
+    pub fn write_to(&self, out: &mut impl Write, label: Option<&str>) -> io::Result<()> {
+        let max_width = *TERMINAL_WIDTH;
+        for diag in &self.items {
+            write_diag(out, diag.span, &diag.message, diag.level, max_width)?;
+        }
+        write_summary(out, self.warnings, self.errors, label)
+    }
+
+    /// Flushes all accumulated diagnostics to `stderr` under a single lock.
+    pub fn emit_stderr(&self, label: Option<&str>) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut out = BufWriter::new(io::stderr().lock());
+        let _ = self.write_to(&mut out, label);
+        let _ = out.flush();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FatalError;
+
+pub fn exit() -> ! {
+    panic::resume_unwind(Box::new(FatalError))
+}
+
+/// Runs `f` while batching all emitted diagnostics on the current thread, catching `FatalError`.
+pub fn collect<T>(f: impl FnOnce() -> T) -> (Result<T, FatalError>, Diagnostics) {
+    let guard = SinkGuard::enter();
+
+    let res = match panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(val) => Ok(val),
+        Err(payload) if payload.is::<FatalError>() => Err(FatalError),
+        Err(payload) => panic::resume_unwind(payload), // `guard` restores previous sink on drop
+    };
+
+    (res, guard.finish())
+}
+
+pub(super) fn record(span: Span, level: Level, message: &str) {
+    let batched = DIAG_SINK.with_borrow_mut(|slot| {
+        if let Some(diags) = slot {
+            diags.push(Diagnostic {
+                span,
+                level,
+                message: message.to_owned(),
+            });
+            true
+        } else {
+            false
+        }
+    });
+
+    if !batched {
+        let mut out = BufWriter::new(io::stderr().lock());
+        let _ = write_diag(&mut out, span, message, level, *TERMINAL_WIDTH);
+        let _ = out.flush();
+    }
+}
+
+thread_local! {
+    static DIAG_SINK: RefCell<Option<Diagnostics>> = const { RefCell::new(None) };
+}
+
+struct SinkGuard {
+    prev: Option<Diagnostics>,
+    active: bool,
+}
+
+impl SinkGuard {
+    fn enter() -> Self {
+        let prev = DIAG_SINK.with_borrow_mut(|slot| slot.replace(Diagnostics::default()));
+        Self { prev, active: true }
+    }
+
+    fn finish(mut self) -> Diagnostics {
+        self.active = false;
+        let prev = self.prev.take();
+        DIAG_SINK
+            .with_borrow_mut(|slot| mem::replace(slot, prev))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let prev = self.prev.take();
+            DIAG_SINK.with_borrow_mut(|slot| *slot = prev);
+        }
+    }
+}
+
+fn write_summary(
+    out: &mut impl Write,
+    warnings: usize,
+    errors: usize,
+    label: Option<&str>,
+) -> io::Result<()> {
+    if warnings == 0 && errors == 0 {
+        return Ok(());
+    }
+    if let Some(label) = label {
+        write!(out, "{label}: ")?;
+    }
+    let w_word = if warnings == 1 { "warning" } else { "warnings" };
+    let e_word = if errors == 1 { "error" } else { "errors" };
+    match (warnings, errors) {
+        (0, 0) => Ok(()),
+        (w, 0) => writeln!(out, "{w} {w_word} generated."),
+        (0, e) => writeln!(out, "{e} {e_word} generated."),
+        (w, e) => writeln!(out, "{w} {w_word} and {e} {e_word} generated."),
+    }
+}
+
+fn write_header(out: &mut impl Write, span: Span, message: &str, level: Level) -> io::Result<()> {
+    let line_starts = span.start.src.line_starts();
+    let last_line = line_starts.len() - 2;
+    let start_idx = (line_starts.partition_point(|&s| s <= span.start.offset) - 1).min(last_line);
+    let column = span.start.offset - line_starts[start_idx];
+
+    let style = level.style();
+    let file_display = String::from_utf8_lossy(span.start.file.as_bytes());
+
+    writeln!(
+        out,
+        "{file_display}:{}:{}: {style}{}{style:#}: {message}",
+        span.start.line,
+        column + 1,
+        level.desc(),
+    )
+}
+
+fn write_single(
+    out: &mut impl Write,
+    span: Span,
+    message: &str,
+    level: Level,
+    max_width: usize,
+) -> io::Result<()> {
+    let file_bytes = span.start.src.bytes();
+    let line_starts = span.start.src.line_starts();
+
+    let span_start = span.start.offset;
+    let span_end = span_start + span.len;
+
+    let last_line = line_starts.len() - 2;
+    let start_idx = (line_starts.partition_point(|&s| s <= span_start) - 1).min(last_line);
+    let end_idx = if span.len == 0 {
+        start_idx
+    } else {
+        (line_starts.partition_point(|&s| s < span_end) - 1).min(last_line)
+    };
+
+    let width = (span.start.line + (end_idx - start_idx))
+        .checked_ilog10()
+        .unwrap_or(0) as usize
+        + 1;
+    let gutter_width = width + 3; // "{line:>width$} | "
+    let style = level.style();
+
+    write_header(out, span, message, level)?;
+
+    for idx in start_idx..=end_idx {
+        let line_start = line_starts[idx];
+        let line_end = line_starts[idx + 1] - 1;
+        let line_bytes = file_bytes[line_start..line_end].trim_suffix(b"\r");
+
+        let hl_start = span_start.saturating_sub(line_start).min(line_bytes.len());
+        let hl_end = span_end
+            .min(line_end)
+            .saturating_sub(line_start)
+            .min(line_bytes.len());
+
+        let before = String::from_utf8_lossy(&line_bytes[..hl_start]);
+        let highlighted = String::from_utf8_lossy(&line_bytes[hl_start..hl_end]);
+        let after = String::from_utf8_lossy(&line_bytes[hl_end..]);
+
+        let win = format_windowed_line(&before, &highlighted, &after, gutter_width, max_width);
+        let left = if win.left_dots { "..." } else { "" };
+        let right = if win.right_dots { "..." } else { "" };
+        let line = span.start.line + (idx - start_idx);
+
+        writeln!(
+            out,
+            "{line:>width$} | {left}{}{style}{}{style:#}{}{right}",
+            win.before, win.highlighted, win.after,
+        )?;
+        writeln!(
+            out,
+            "{:width$} | {:pad$}{style}{:^<caret_len$}{style:#}",
+            "",
+            "",
+            "",
+            pad = win.pad,
+            caret_len = win.caret_len,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn write_diag(
+    out: &mut impl Write,
+    span: Span,
+    message: &str,
+    level: Level,
+    max_width: usize,
+) -> io::Result<()> {
+    write_single(out, span, message, level, max_width)?;
 
     let mut macro_frames = Vec::new();
     let mut include_frames = Vec::new();
@@ -63,14 +318,20 @@ pub(super) fn emit_msg(span: Span, message: &str, level: Level) {
                 collect_paste_operands(lhs, macro_frame, &mut operands);
                 collect_paste_operands(rhs, macro_frame, &mut operands);
                 for op in operands {
-                    emit_operand_note("pasted operand here", op, enclosing_call, max_width);
+                    write_operand_note(out, "pasted operand here", op, enclosing_call, max_width)?;
                 }
             }
             ExpansionData::Stringify {
                 arg: Some(arg_span),
                 ..
             } => {
-                emit_operand_note("stringified from here", arg_span, enclosing_call, max_width);
+                write_operand_note(
+                    out,
+                    "stringified from here",
+                    arg_span,
+                    enclosing_call,
+                    max_width,
+                )?;
             }
             _ => {}
         }
@@ -81,92 +342,18 @@ pub(super) fn emit_msg(span: Span, message: &str, level: Level) {
     for (idx, &(name, call_site)) in macro_frames.iter().enumerate() {
         let msg = format!("in expansion of macro `{name}`");
         if n <= 3 || idx == 0 || idx == n - 1 {
-            emit_single(call_site, &msg, Level::Note, max_width);
+            write_single(out, call_site, &msg, Level::Note, max_width)?;
         } else {
-            emit_header(call_site, &msg, Level::Note);
+            write_header(out, call_site, &msg, Level::Note)?;
         }
     }
 
     // Include stack as compact one-liners.
     for site in include_frames {
-        emit_header(site, "included from here", Level::Note);
+        write_header(out, site, "included from here", Level::Note)?;
     }
-}
 
-fn emit_single(span: Span, message: &str, level: Level, max_width: usize) {
-    let file_bytes = span.start.src.bytes();
-    let line_starts = span.start.src.line_starts();
-
-    let span_start = span.start.offset;
-    let span_end = span_start + span.len;
-
-    let last_line = line_starts.len() - 2;
-    let start_idx = (line_starts.partition_point(|&s| s <= span_start) - 1).min(last_line);
-    let end_idx = if span.len == 0 {
-        start_idx
-    } else {
-        (line_starts.partition_point(|&s| s < span_end) - 1).min(last_line)
-    };
-
-    let width = (span.start.line + (end_idx - start_idx))
-        .checked_ilog10()
-        .unwrap_or(0) as usize
-        + 1;
-    let gutter_width = width + 3; // "{line:>width$} | "
-    let style = level.style();
-
-    emit_header(span, message, level);
-
-    for idx in start_idx..=end_idx {
-        let line_start = line_starts[idx];
-        let line_end = line_starts[idx + 1] - 1;
-        let line_bytes = file_bytes[line_start..line_end].trim_suffix(b"\r");
-
-        let hl_start = span_start.saturating_sub(line_start).min(line_bytes.len());
-        let hl_end = span_end
-            .min(line_end)
-            .saturating_sub(line_start)
-            .min(line_bytes.len());
-
-        let before = String::from_utf8_lossy(&line_bytes[..hl_start]);
-        let highlighted = String::from_utf8_lossy(&line_bytes[hl_start..hl_end]);
-        let after = String::from_utf8_lossy(&line_bytes[hl_end..]);
-
-        let win = format_windowed_line(&before, &highlighted, &after, gutter_width, max_width);
-        let left = if win.left_dots { "..." } else { "" };
-        let right = if win.right_dots { "..." } else { "" };
-        let line = span.start.line + (idx - start_idx);
-
-        eprintln!(
-            "{line:>width$} | {left}{}{style}{}{style:#}{}{right}",
-            win.before, win.highlighted, win.after,
-        );
-        eprintln!(
-            "{:width$} | {:pad$}{style}{:^<caret_len$}{style:#}",
-            "",
-            "",
-            "",
-            pad = win.pad,
-            caret_len = win.caret_len,
-        );
-    }
-}
-
-fn emit_header(span: Span, message: &str, level: Level) {
-    let line_starts = span.start.src.line_starts();
-    let last_line = line_starts.len() - 2;
-    let start_idx = (line_starts.partition_point(|&s| s <= span.start.offset) - 1).min(last_line);
-    let column = span.start.offset - line_starts[start_idx];
-
-    let style = level.style();
-    let file_display = String::from_utf8_lossy(span.start.file.as_bytes());
-
-    eprintln!(
-        "{file_display}:{}:{}: {style}{}{style:#}: {message}",
-        span.start.line,
-        column + 1,
-        level.desc(),
-    );
+    Ok(())
 }
 
 fn collect_paste_operands(span: Span, frame: Expansion, out: &mut Vec<Span>) {
@@ -185,13 +372,19 @@ fn collect_paste_operands(span: Span, frame: Expansion, out: &mut Vec<Span>) {
     }
 }
 
-fn emit_operand_note(msg: &str, span: Span, enclosing_call: Option<Span>, max_width: usize) {
+fn write_operand_note(
+    out: &mut impl Write,
+    msg: &str,
+    span: Span,
+    enclosing_call: Option<Span>,
+    max_width: usize,
+) -> io::Result<()> {
     let same_line = enclosing_call
         .is_some_and(|call| call.start.src == span.start.src && call.start.line == span.start.line);
     if same_line {
-        emit_header(span, msg, Level::Note);
+        write_header(out, span, msg, Level::Note)
     } else {
-        emit_single(span, msg, Level::Note, max_width);
+        write_single(out, span, msg, Level::Note, max_width)
     }
 }
 

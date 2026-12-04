@@ -11,7 +11,7 @@ use crate::{
     Expansion, Ident, PpNumber, PpToken,
     PpTokenKind::{self, *},
     Punct::*,
-    QuotedData, QuotedKind, Span, Whitespace, span,
+    QuotedData, QuotedKind, Span, Whitespace,
 };
 
 #[derive(Debug, Clone)]
@@ -618,7 +618,7 @@ fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: us
         ));
     }
     def_span.emit_note(&format!("macro `{name}` defined here"));
-    span::exit()
+    crate::exit()
 }
 
 fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {

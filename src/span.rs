@@ -1,17 +1,16 @@
 mod diag;
 
+use std::cell::RefCell;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::iter::FusedIterator;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-use std::{fs, io, iter, panic, ptr};
+use std::{fs, io, iter, ptr};
 
 use hashbrown::HashMap;
-use parking_lot::RwLock;
 
-use crate::span::diag::Level;
 use crate::{Ident, QuotedData};
+pub use diag::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Location {
@@ -30,27 +29,24 @@ struct SourceFileData {
 #[derive(Clone, Copy)]
 pub struct SourceFile(&'static SourceFileData);
 
-static FILE_CACHE: LazyLock<RwLock<HashMap<PathBuf, SourceFile>>> = LazyLock::new(RwLock::default);
+thread_local! {
+    static FILE_CACHE: RefCell<HashMap<PathBuf, SourceFile>> = RefCell::default();
+}
 
 impl SourceFile {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().canonicalize()?;
 
-        // Fast path: already loaded.
-        if let Some(&file) = FILE_CACHE.read().get(&path) {
-            return Ok(file);
-        }
+        FILE_CACHE.with_borrow_mut(|cache| {
+            if let Some(&file) = cache.get(&path) {
+                return Ok(file);
+            }
 
-        // Slow path: hold write lock across check + read so concurrent callers don't double-read.
-        let mut cache = FILE_CACHE.write();
-        if let Some(&file) = cache.get(&path) {
-            return Ok(file);
-        }
-
-        let src = fs::read(&path)?;
-        let file = Self::from_bytes(path.clone().into_boxed_path(), src);
-        cache.insert(path, file);
-        Ok(file)
+            let src = fs::read(&path)?;
+            let file = Self::from_bytes(path.clone().into_boxed_path(), src);
+            cache.insert(path, file);
+            Ok(file)
+        })
     }
 
     fn from_bytes(path: Box<Path>, mut bytes: Vec<u8>) -> Self {
@@ -294,26 +290,19 @@ impl Span {
     }
 
     pub fn emit_fatal(self, message: &str) -> ! {
-        diag::emit_msg(self, message, Level::Error);
+        record(self, Level::Error, message);
         exit()
     }
 
     pub fn emit_err(self, message: &str) {
-        diag::emit_msg(self, message, Level::Error);
+        record(self, Level::Error, message);
     }
 
     pub fn emit_warn(self, message: &str) {
-        diag::emit_msg(self, message, Level::Warning);
+        record(self, Level::Warning, message);
     }
 
     pub fn emit_note(self, message: &str) {
-        diag::emit_msg(self, message, Level::Note);
+        record(self, Level::Note, message);
     }
 }
-
-pub fn exit() -> ! {
-    panic::resume_unwind(Box::new(FatalError))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FatalError;
