@@ -43,7 +43,7 @@ impl Macro {
         }
 
         if !next_token.whitespace.is_space() {
-            span.emit_warn("missing whitespace after the macro name");
+            emit_warn!(span, "missing whitespace after the macro name");
         }
 
         let body = parse_macro_body(&mut iter::once(next_token).chain(stream), None);
@@ -326,35 +326,30 @@ impl MacroExpansionCtx {
         defined_token: PpToken,
     ) -> PpToken {
         let Some(first) = source.next() else {
-            defined_token
-                .span
-                .emit_fatal("operator `defined` requires an identifier")
+            emit_fatal!(
+                defined_token.span,
+                "operator `defined` requires an identifier"
+            )
         };
 
         let (ident, end_span) = match first.kind {
             Ident(ident) => (ident, first.span),
             Punct(LParen) => {
                 let Some(token) = source.next() else {
-                    first.span.emit_fatal("expected identifier after `(`")
+                    emit_fatal!(first.span, "expected identifier after `(`")
                 };
                 let Ident(ident) = token.kind else {
-                    token
-                        .span
-                        .emit_fatal(&format!("expected identifier, found `{token}`"))
+                    emit_fatal!(token.span, "expected identifier, found `{token}`")
                 };
                 let Some(rparen) = source.next() else {
-                    first.span.emit_fatal("missing `)` after `defined`")
+                    emit_fatal!(first.span, "missing `)` after `defined`")
                 };
                 if rparen.kind != Punct(RParen) {
-                    rparen
-                        .span
-                        .emit_fatal(&format!("expected `)`, found `{rparen}`"))
+                    emit_fatal!(rparen.span, "expected `)`, found `{rparen}`")
                 }
                 (ident, rparen.span)
             }
-            _ => first
-                .span
-                .emit_fatal(&format!("expected identifier or `(`, found `{first}`")),
+            _ => emit_fatal!(first.span, "expected identifier or `(`, found `{first}`"),
         };
 
         let is_defined = self.is_defined(ident);
@@ -456,7 +451,7 @@ fn parse_macro_params(
     lparen_span: Span,
 ) -> Box<[Ident]> {
     let Some(mut token) = stream.next() else {
-        lparen_span.emit_fatal("unterminated macro parameter list")
+        emit_fatal!(lparen_span, "unterminated macro parameter list")
     };
 
     if token.kind == Punct(RParen) {
@@ -466,20 +461,16 @@ fn parse_macro_params(
     let mut params = Vec::new();
     loop {
         let Ident(param) = token.kind else {
-            token
-                .span
-                .emit_fatal(&format!("expected parameter name, found `{token}`"))
+            emit_fatal!(token.span, "expected parameter name, found `{token}`")
         };
 
         if params.contains(&param) {
-            token
-                .span
-                .emit_fatal(&format!("duplicate macro parameter `{param}`"))
+            emit_fatal!(token.span, "duplicate macro parameter `{param}`")
         }
         params.push(param);
 
         let Some(sep) = stream.next() else {
-            lparen_span.emit_fatal("unterminated macro parameter list")
+            emit_fatal!(lparen_span, "unterminated macro parameter list")
         };
 
         match sep.kind {
@@ -487,11 +478,9 @@ fn parse_macro_params(
             Punct(Comma) => {
                 token = stream
                     .next()
-                    .unwrap_or_else(|| sep.span.emit_fatal("expected parameter name after `,`"));
+                    .unwrap_or_else(|| emit_fatal!(sep.span, "expected parameter name after `,`"));
             }
-            _ => sep
-                .span
-                .emit_fatal(&format!("expected `,` or `)`, found `{sep}`")),
+            _ => emit_fatal!(sep.span, "expected `,` or `)`, found `{sep}`"),
         }
     }
 }
@@ -521,15 +510,14 @@ fn parse_macro_body(
                         span: token.span.merge(next.span),
                     }));
                 } else {
-                    token
-                        .span
-                        .emit_fatal("`#` is not followed by a macro parameter")
+                    emit_fatal!(token.span, "`#` is not followed by a macro parameter")
                 }
             }
             DoublePound => match body.last_mut() {
-                None => token
-                    .span
-                    .emit_fatal("`##` cannot appear at either end of a macro expansion"),
+                None => emit_fatal!(
+                    token.span,
+                    "`##` cannot appear at either end of a macro expansion"
+                ),
                 Some(MacroToken::Paste(_)) => {}
                 Some(last) => {
                     if let MacroToken::Param(arg) = *last {
@@ -555,7 +543,10 @@ fn parse_macro_body(
     }
 
     if let Some(&MacroToken::Paste(span)) = body.last() {
-        span.emit_fatal("`##` cannot appear at either end of a macro expansion")
+        emit_fatal!(
+            span,
+            "`##` cannot appear at either end of a macro expansion"
+        )
     }
 
     body.into_boxed_slice()
@@ -573,7 +564,7 @@ fn parse_args(
 
     loop {
         let Some(mut token) = iter.next() else {
-            lparen_span.emit_fatal("unterminated macro invocation")
+            emit_fatal!(lparen_span, "unterminated macro invocation")
         };
 
         match token.kind {
@@ -609,16 +600,18 @@ fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: us
         "arguments"
     };
     if got < expected {
-        span.emit_err(&format!(
+        emit_err!(
+            span,
             "macro `{name}` requires {expected} {plural}, but only {got} given"
-        ));
+        );
     } else {
-        span.emit_err(&format!(
+        emit_err!(
+            span,
             "macro `{name}` passed {got} arguments, but takes just {expected}"
-        ));
+        );
     }
-    def_span.emit_note(&format!("macro `{name}` defined here"));
-    crate::exit()
+    emit_note!(def_span, "macro `{name}` defined here");
+    crate::abort_if_errors();
 }
 
 fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
@@ -662,9 +655,10 @@ fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
 
 fn paste_tokens(lhs: ExpToken, rhs: ExpToken, span: Span) -> ExpToken {
     let Some(kind) = concat_tokens(lhs.kind, rhs.kind) else {
-        span.emit_fatal(&format!(
+        emit_fatal!(
+            span,
             "pasting `{lhs}` and `{rhs}` does not give a valid preprocessing token"
-        ))
+        )
     };
     ExpToken {
         tok: PpToken {

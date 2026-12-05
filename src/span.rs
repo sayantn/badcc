@@ -1,17 +1,19 @@
 mod diag;
 
-use std::cell::RefCell;
-use std::fmt::Debug;
+use std::cell::{Cell, RefCell};
+use std::fmt::{self, Debug, Formatter};
 use std::hash::Hash;
+use std::io::{self, Write};
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::{fs, io, iter, ptr};
+use std::process;
+use std::{fs, iter, ptr};
 
+use diag::Level;
 use hashbrown::HashMap;
 
 use crate::{Ident, QuotedData};
-pub use diag::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Location {
@@ -96,7 +98,7 @@ impl Hash for SourceFile {
 }
 
 impl Debug for SourceFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_tuple("SourceFile").field(&self.path()).finish()
     }
 }
@@ -290,20 +292,102 @@ impl Span {
         }
     }
 
-    pub fn emit_fatal(self, message: &str) -> ! {
+    #[cold]
+    pub fn emit_fatal(self, message: fmt::Arguments<'_>) -> ! {
         record(self, Level::Error, message);
         exit()
     }
 
-    pub fn emit_err(self, message: &str) {
+    #[cold]
+    pub fn emit_err(self, message: fmt::Arguments<'_>) {
         record(self, Level::Error, message);
     }
 
-    pub fn emit_warn(self, message: &str) {
+    #[cold]
+    pub fn emit_warn(self, message: fmt::Arguments<'_>) {
         record(self, Level::Warning, message);
     }
 
-    pub fn emit_note(self, message: &str) {
+    #[cold]
+    pub fn emit_note(self, message: fmt::Arguments<'_>) {
         record(self, Level::Note, message);
     }
+}
+
+#[macro_export]
+macro_rules! emit_fatal {
+    ($span:expr, $($arg:tt)+) => {
+        ($span).emit_fatal(::std::format_args!($($arg)+))
+    };
+}
+
+#[macro_export]
+macro_rules! emit_err {
+    ($span:expr, $($arg:tt)+) => {
+        ($span).emit_err(::std::format_args!($($arg)+))
+    };
+}
+
+#[macro_export]
+macro_rules! emit_warn {
+    ($span:expr, $($arg:tt)+) => {
+        ($span).emit_warn(::std::format_args!($($arg)+))
+    };
+}
+
+#[macro_export]
+macro_rules! emit_note {
+    ($span:expr, $($arg:tt)+) => {
+        ($span).emit_note(::std::format_args!($($arg)+))
+    };
+}
+
+/// Phase barrier: print summary and exit(1) if any errors occurred so far.
+pub fn abort_if_errors() {
+    if ERRORS.get() > 0 {
+        exit();
+    }
+}
+
+/// Call at the end of `main` after output is flushed to print any remaining warnings.
+pub fn finish() {
+    if ERRORS.get() > 0 {
+        exit();
+    }
+    emit_summary();
+}
+
+fn emit_summary() {
+    let warnings = WARNINGS.get();
+    let errors = ERRORS.get();
+    if warnings == 0 && errors == 0 {
+        return;
+    }
+
+    let mut buf = Vec::with_capacity(64);
+    let _ = diag::write_summary(&mut buf, warnings, errors);
+    let _ = io::stderr().lock().write_all(&buf);
+}
+
+#[cold]
+fn exit() -> ! {
+    emit_summary();
+    process::exit(1);
+}
+
+fn record(span: Span, level: Level, message: fmt::Arguments<'_>) {
+    match level {
+        Level::Error => ERRORS.set(ERRORS.get() + 1),
+        Level::Warning => WARNINGS.set(WARNINGS.get() + 1),
+        Level::Note => {}
+    }
+
+    let mut buf = Vec::with_capacity(512);
+    let _ = diag::write_diag(&mut buf, span, message, level);
+    let _ = io::stderr().lock().write_all(&buf);
+}
+
+thread_local! {
+    static ERRORS: Cell<usize> = const { Cell::new(0) };
+    static WARNINGS: Cell<usize> = const { Cell::new(0) };
 }

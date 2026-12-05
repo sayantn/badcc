@@ -50,7 +50,7 @@ impl Preprocessor {
         while out.len() == start_len {
             let Some(token) = self.source.next() else {
                 if let Some(top) = self.cond_stack.last() {
-                    top.span.emit_fatal("unterminated `#if`");
+                    emit_fatal!(top.span, "unterminated `#if`");
                 }
                 return false;
             };
@@ -59,7 +59,7 @@ impl Preprocessor {
             if let Some(top) = self.cond_stack.last()
                 && self.source.inner().depth() < top.depth
             {
-                top.span.emit_fatal("unterminated `#if`");
+                emit_fatal!(top.span, "unterminated `#if`");
             }
 
             if token.kind == PpTokenKind::Pound && token.whitespace == Whitespace::Newline {
@@ -96,7 +96,7 @@ impl Preprocessor {
         let dir_span = pound_span.merge(dir.span);
 
         let PpTokenKind::Ident(name) = dir.kind else {
-            dir_span.emit_fatal(&format!("invalid preprocessing directive `#{dir}`"))
+            emit_fatal!(dir_span, "invalid preprocessing directive `#{dir}`")
         };
         match name {
             Ident::DEFINE => self.handle_define(dir_span),
@@ -111,44 +111,38 @@ impl Preprocessor {
             Ident::ERROR => self.handle_error(dir_span),
             Ident::LINE => self.handle_line(dir_span),
             Ident::PRAGMA => self.handle_pragma(dir_span),
-            _ => dir_span.emit_fatal(&format!("invalid preprocessing directive `#{dir}`")),
+            _ => emit_fatal!(dir_span, "invalid preprocessing directive `#{dir}`"),
         }
     }
 
     fn handle_define(&mut self, dir_span: Span) {
         let Some(name_tok) = self.source.inner_mut().next_in_line() else {
-            dir_span.emit_fatal("no macro name given in `#define` directive");
+            emit_fatal!(dir_span, "no macro name given in `#define` directive");
         };
         let PpTokenKind::Ident(name) = name_tok.kind else {
-            name_tok.span.emit_fatal("macro names must be identifiers");
+            emit_fatal!(name_tok.span, "macro names must be identifiers");
         };
         if name == Ident::DEFINED {
-            name_tok
-                .span
-                .emit_fatal("`defined` cannot be used as a macro name");
+            emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
         }
 
         let macro_ = Macro::parse(&mut self.source.inner_mut().in_line(), name_tok.span);
 
         if let Some(prev) = self.ctx.macros.insert(name, macro_) {
-            name_tok
-                .span
-                .emit_warn(&format!("redefinition of macro `{name}`"));
-            prev.span.emit_note("previous definition was here");
+            emit_warn!(name_tok.span, "redefinition of macro `{name}`");
+            emit_note!(prev.span, "previous definition was here");
         }
     }
 
     fn handle_undef(&mut self, dir_span: Span) {
         let Some(name_tok) = self.source.inner_mut().next_in_line() else {
-            dir_span.emit_fatal("no macro name given in `#undef` directive")
+            emit_fatal!(dir_span, "no macro name given in `#undef` directive")
         };
         let PpTokenKind::Ident(name) = name_tok.kind else {
-            name_tok.span.emit_fatal("macro names must be identifiers");
+            emit_fatal!(name_tok.span, "macro names must be identifiers");
         };
         if name == Ident::DEFINED {
-            name_tok
-                .span
-                .emit_fatal("`defined` cannot be used as a macro name");
+            emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
         }
 
         self.ctx.macros.remove(&name);
@@ -158,10 +152,10 @@ impl Preprocessor {
     fn handle_ifdef(&mut self, dir_span: Span, invert: bool) {
         let dir_name = if invert { Ident::IFNDEF } else { Ident::IFDEF };
         let Some(name_tok) = self.source.inner_mut().next_in_line() else {
-            dir_span.emit_fatal(&format!("no macro name given in `#{dir_name}` directive"));
+            emit_fatal!(dir_span, "no macro name given in `#{dir_name}` directive");
         };
         let PpTokenKind::Ident(name) = name_tok.kind else {
-            name_tok.span.emit_fatal("macro names must be identifiers");
+            emit_fatal!(name_tok.span, "macro names must be identifiers");
         };
         self.warn_trailing_tokens(dir_name.as_str());
 
@@ -180,10 +174,10 @@ impl Preprocessor {
             .last()
             .filter(|frame| frame.depth == self.source.inner().depth())
         else {
-            dir_span.emit_fatal("`#elif` without `#if`");
+            emit_fatal!(dir_span, "`#elif` without `#if`");
         };
         if frame.seen_else {
-            dir_span.emit_fatal("`#elif` after `#else`");
+            emit_fatal!(dir_span, "`#elif` after `#else`");
         }
         // Active code guarantees an earlier branch was already taken.
         debug_assert!(frame.branch_taken);
@@ -198,10 +192,10 @@ impl Preprocessor {
             .last_mut()
             .filter(|frame| frame.depth == self.source.inner().depth())
         else {
-            dir_span.emit_fatal("`#else` without `#if`");
+            emit_fatal!(dir_span, "`#else` without `#if`");
         };
         if frame.seen_else {
-            dir_span.emit_fatal("`#else` after `#else`");
+            emit_fatal!(dir_span, "`#else` after `#else`");
         }
         frame.seen_else = true;
 
@@ -215,7 +209,7 @@ impl Preprocessor {
             .pop()
             .is_none_or(|frame| frame.depth != self.source.inner().depth())
         {
-            dir_span.emit_fatal("`#endif` without `#if`");
+            emit_fatal!(dir_span, "`#endif` without `#if`");
         }
         self.warn_trailing_tokens("endif");
     }
@@ -252,7 +246,7 @@ impl Preprocessor {
         loop {
             let Some(pound_span) = self.source.inner_mut().skip_to_next_directive() else {
                 let frame = self.cond_stack.last().unwrap();
-                frame.span.emit_fatal("unterminated `#if`");
+                emit_fatal!(frame.span, "unterminated `#if`");
             };
 
             let Some(dir) = self.source.inner_mut().next_in_line() else {
@@ -274,7 +268,7 @@ impl Preprocessor {
                 Ident::ELSE if nest == 0 => {
                     let frame = self.cond_stack.last_mut().unwrap();
                     if frame.seen_else {
-                        dir_span.emit_fatal("`#else` after `#else`");
+                        emit_fatal!(dir_span, "`#else` after `#else`");
                     }
                     frame.seen_else = true;
 
@@ -292,7 +286,7 @@ impl Preprocessor {
                         (frame.seen_else, frame.branch_taken)
                     };
                     if seen_else {
-                        dir_span.emit_fatal("`#elif` after `#else`");
+                        emit_fatal!(dir_span, "`#elif` after `#else`");
                     }
                     if !branch_taken && self.eval_if_line(dir_span) {
                         self.cond_stack.last_mut().unwrap().branch_taken = true;
@@ -321,12 +315,12 @@ impl Preprocessor {
             };
 
         if name == QuotedData::EMPTY {
-            header_span.emit_fatal("empty filename in `#include`");
+            emit_fatal!(header_span, "empty filename in `#include`");
         }
 
         let include_site = dir_span.merge(header_span);
         if self.source.inner().depth() >= MAX_INCLUDE_DEPTH {
-            include_site.emit_fatal("#include nested too deeply");
+            emit_fatal!(include_site, "#include nested too deeply");
         }
 
         let lexer = self.resolve_include(kind, name, include_site);
@@ -334,14 +328,14 @@ impl Preprocessor {
     }
 
     fn resolve_include(&self, kind: HeaderKind, name: QuotedData, include_site: Span) -> Lexer {
-        let path_str = str::from_utf8(name.as_bytes())
-            .unwrap_or_else(|_| include_site.emit_fatal("non-UTF-8 path in `#include` directive"));
+        let path_str = str::from_utf8(name.as_bytes()).unwrap_or_else(|_| {
+            emit_fatal!(include_site, "non-UTF-8 path in `#include` directive")
+        });
         let rel = Path::new(path_str);
 
         if rel.is_absolute() {
-            return try_open_header(rel, include_site).unwrap_or_else(|| {
-                include_site.emit_fatal(&format!("`{path_str}`: file not found"))
-            });
+            return try_open_header(rel, include_site)
+                .unwrap_or_else(|| emit_fatal!(include_site, "`{path_str}`: file not found"));
         }
 
         // For `#include "..."`, check the physical directory of the current file first
@@ -358,7 +352,7 @@ impl Preprocessor {
             }
         }
 
-        include_site.emit_fatal(&format!("`{path_str}`: file not found"))
+        emit_fatal!(include_site, "`{path_str}`: file not found")
     }
 
     fn handle_error(&mut self, dir_span: Span) {
@@ -372,9 +366,9 @@ impl Preprocessor {
             write!(msg, "{tok}").unwrap();
         }
         if msg.is_empty() {
-            dir_span.emit_fatal("#error");
+            emit_fatal!(dir_span, "#error");
         }
-        dir_span.emit_fatal(&format!("#error {msg}"));
+        emit_fatal!(dir_span, "#error {msg}");
     }
 
     fn handle_line(&mut self, dir_span: Span) {
@@ -385,26 +379,24 @@ impl Preprocessor {
         );
 
         let [line_tok, rest @ ..] = tokens.as_slice() else {
-            dir_span.emit_fatal("unexpected end of line after `#line`");
+            emit_fatal!(dir_span, "unexpected end of line after `#line`");
         };
         let line = match line_tok.kind {
             PpTokenKind::Number(n) if let Ok(v @ 1..) = n.as_str().parse() => v,
-            _ => line_tok.span.emit_fatal(&format!(
+            _ => emit_fatal!(
+                line_tok.span,
                 "`{line_tok}` after `#line` is not a positive integer"
-            )),
+            ),
         };
 
         let file = match rest {
             [] => None,
             [file_tok, extra @ ..] => {
                 let PpTokenKind::Quoted(QuotedKind::String, file) = file_tok.kind else {
-                    file_tok
-                        .span
-                        .emit_fatal(&format!("`{file_tok}` is not a valid filename"));
+                    emit_fatal!(file_tok.span, "`{file_tok}` is not a valid filename");
                 };
                 if let Some(tok) = extra.first() {
-                    tok.span
-                        .emit_warn("extra tokens at end of `#line` directive");
+                    emit_warn!(tok.span, "extra tokens at end of `#line` directive");
                 }
                 Some(file)
             }
@@ -423,9 +415,10 @@ impl Preprocessor {
 
     fn warn_trailing_tokens(&mut self, directive: &str) {
         if let Some(extra) = self.source.inner_mut().next_in_line() {
-            extra
-                .span
-                .emit_warn(&format!("extra tokens at end of `#{directive}` directive"));
+            emit_warn!(
+                extra.span,
+                "extra tokens at end of `#{directive}` directive"
+            );
             self.source.inner_mut().current_mut().skip_line();
         }
     }
@@ -435,9 +428,10 @@ fn parse_expanded_include(tokens: &[PpToken], dir_span: Span) -> (HeaderKind, Qu
     match tokens {
         [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::String, data) = tok.kind => {
             if let Some(extra) = rest.first() {
-                extra
-                    .span
-                    .emit_warn("extra tokens at the end of `#include` directive");
+                emit_warn!(
+                    extra.span,
+                    "extra tokens at the end of `#include` directive"
+                );
             }
             (HeaderKind::Quoted, data, tok.span)
         }
@@ -448,13 +442,11 @@ fn parse_expanded_include(tokens: &[PpToken], dir_span: Span) -> (HeaderKind, Qu
                 .iter()
                 .position(|t| t.kind == PpTokenKind::Punct(Punct::Gt))
             else {
-                lt.span.emit_fatal("missing terminating `>` character");
+                emit_fatal!(lt.span, "missing terminating `>` character");
             };
 
             if let Some(extra) = rest.get(gt_idx + 1) {
-                extra
-                    .span
-                    .emit_warn("extra tokens at end of `#include` directive");
+                emit_warn!(extra.span, "extra tokens at end of `#include` directive");
             }
 
             let mut bytes = Vec::new();
@@ -471,7 +463,7 @@ fn parse_expanded_include(tokens: &[PpToken], dir_span: Span) -> (HeaderKind, Qu
                 lt.span.merge(rest[gt_idx].span),
             )
         }
-        _ => dir_span.emit_fatal("`#include` expects \"FILENAME\" or <FILENAME>"),
+        _ => emit_fatal!(dir_span, "`#include` expects \"FILENAME\" or <FILENAME>"),
     }
 }
 
@@ -486,6 +478,6 @@ fn try_open_header(path: &Path, span: Span) -> Option<Lexer> {
         {
             None
         }
-        Err(err) => span.emit_fatal(&format!("failed to read `{}`: {err}", path.display())),
+        Err(err) => emit_fatal!(span, "failed to read `{}`: {err}", path.display()),
     }
 }

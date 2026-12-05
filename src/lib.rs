@@ -26,10 +26,12 @@
     clippy::too_many_lines
 )]
 
+#[macro_use]
+mod span;
+
 mod intern;
 mod lexer;
 mod preprocessor;
-mod span;
 mod token;
 
 pub use intern::*;
@@ -68,7 +70,5 @@ const _: () = {
         PpTokenKind,
         Lexer,
         Preprocessor,
-        Diagnostic,
-        Diagnostics,
     );
 };

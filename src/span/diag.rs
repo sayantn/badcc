@@ -1,8 +1,6 @@
-use std::cell::RefCell;
-use std::io::{self, BufWriter, Write};
-use std::panic::{self, AssertUnwindSafe};
+use std::io::{self, IsTerminal, Write};
 use std::sync::LazyLock;
-use std::{env, mem};
+use std::{env, fmt};
 
 use anstyle::{AnsiColor, Color, Style};
 use terminal_size::Width;
@@ -11,7 +9,7 @@ use unicode_width::UnicodeWidthChar;
 use super::{Expansion, ExpansionData, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
+pub(super) enum Level {
     Error,
     Warning,
     Note,
@@ -23,6 +21,9 @@ impl Level {
     const NOTE_STYLE: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Blue)));
 
     fn style(self) -> Style {
+        if !*USE_COLOR {
+            return Style::new();
+        }
         match self {
             Self::Error => Self::ERROR_STYLE,
             Self::Warning => Self::WARNING_STYLE,
@@ -39,156 +40,11 @@ impl Level {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Diagnostic {
-    pub span: Span,
-    pub level: Level,
-    pub message: String,
-}
-
-#[derive(Debug, Default)]
-pub struct Diagnostics {
-    items: Vec<Diagnostic>,
-    errors: usize,
-    warnings: usize,
-}
-
-impl Diagnostics {
-    pub fn items(&self) -> &[Diagnostic] {
-        &self.items
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub fn error_count(&self) -> usize {
-        self.errors
-    }
-
-    pub fn warning_count(&self) -> usize {
-        self.warnings
-    }
-
-    pub fn has_errors(&self) -> bool {
-        self.errors > 0
-    }
-
-    fn push(&mut self, diag: Diagnostic) {
-        match diag.level {
-            Level::Error => self.errors += 1,
-            Level::Warning => self.warnings += 1,
-            Level::Note => {}
-        }
-        self.items.push(diag);
-    }
-
-    /// Renders all accumulated diagnostics and an optional summary line into `out`.
-    pub fn write_to(&self, out: &mut impl Write, label: Option<&str>) -> io::Result<()> {
-        let max_width = *TERMINAL_WIDTH;
-        for diag in &self.items {
-            write_diag(out, diag.span, &diag.message, diag.level, max_width)?;
-        }
-        write_summary(out, self.warnings, self.errors, label)
-    }
-
-    /// Flushes all accumulated diagnostics to `stderr` under a single lock.
-    pub fn emit_stderr(&self, label: Option<&str>) {
-        if self.items.is_empty() {
-            return;
-        }
-        let mut out = BufWriter::new(io::stderr().lock());
-        let _ = self.write_to(&mut out, label);
-        let _ = out.flush();
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FatalError;
-
-pub fn exit() -> ! {
-    panic::resume_unwind(Box::new(FatalError))
-}
-
-/// Runs `f` while batching all emitted diagnostics on the current thread, catching `FatalError`.
-pub fn collect<T>(f: impl FnOnce() -> T) -> (Result<T, FatalError>, Diagnostics) {
-    let guard = SinkGuard::enter();
-
-    let res = match panic::catch_unwind(AssertUnwindSafe(f)) {
-        Ok(val) => Ok(val),
-        Err(payload) if payload.is::<FatalError>() => Err(FatalError),
-        Err(payload) => panic::resume_unwind(payload), // `guard` restores previous sink on drop
-    };
-
-    (res, guard.finish())
-}
-
-pub(super) fn record(span: Span, level: Level, message: &str) {
-    let batched = DIAG_SINK.with_borrow_mut(|slot| {
-        if let Some(diags) = slot {
-            diags.push(Diagnostic {
-                span,
-                level,
-                message: message.to_owned(),
-            });
-            true
-        } else {
-            false
-        }
-    });
-
-    if !batched {
-        let mut out = BufWriter::new(io::stderr().lock());
-        let _ = write_diag(&mut out, span, message, level, *TERMINAL_WIDTH);
-        let _ = out.flush();
-    }
-}
-
-thread_local! {
-    static DIAG_SINK: RefCell<Option<Diagnostics>> = const { RefCell::new(None) };
-}
-
-struct SinkGuard {
-    prev: Option<Diagnostics>,
-    active: bool,
-}
-
-impl SinkGuard {
-    fn enter() -> Self {
-        let prev = DIAG_SINK.with_borrow_mut(|slot| slot.replace(Diagnostics::default()));
-        Self { prev, active: true }
-    }
-
-    fn finish(mut self) -> Diagnostics {
-        self.active = false;
-        let prev = self.prev.take();
-        DIAG_SINK
-            .with_borrow_mut(|slot| mem::replace(slot, prev))
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for SinkGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let prev = self.prev.take();
-            DIAG_SINK.with_borrow_mut(|slot| *slot = prev);
-        }
-    }
-}
-
-fn write_summary(
+pub(super) fn write_summary(
     out: &mut impl Write,
     warnings: usize,
     errors: usize,
-    label: Option<&str>,
 ) -> io::Result<()> {
-    if warnings == 0 && errors == 0 {
-        return Ok(());
-    }
-    if let Some(label) = label {
-        write!(out, "{label}: ")?;
-    }
     let w_word = if warnings == 1 { "warning" } else { "warnings" };
     let e_word = if errors == 1 { "error" } else { "errors" };
     match (warnings, errors) {
@@ -199,7 +55,109 @@ fn write_summary(
     }
 }
 
-fn write_header(out: &mut impl Write, span: Span, message: &str, level: Level) -> io::Result<()> {
+pub(super) fn write_diag(
+    out: &mut impl Write,
+    span: Span,
+    message: fmt::Arguments<'_>,
+    level: Level,
+) -> io::Result<()> {
+    let max_width = *TERMINAL_WIDTH;
+    write_single(out, span, message, level, max_width)?;
+
+    let mut macro_frames = Vec::new();
+    let mut include_frames = Vec::new();
+    for exp in span.ancestors() {
+        match *exp.0 {
+            ExpansionData::Macro { name, call_site } => macro_frames.push((name, call_site)),
+            ExpansionData::Include { include_site } => include_frames.push(include_site),
+            ExpansionData::Paste { .. } | ExpansionData::Stringify { .. } => unreachable!(),
+        }
+    }
+
+    // Macro expansion stack: full snippets up to depth 3; collapse middle frames beyond that.
+    let n = macro_frames.len();
+    for (idx, &(name, call_site)) in macro_frames.iter().enumerate() {
+        if n <= 3 || idx == 0 || idx == n - 1 {
+            write_single(
+                out,
+                call_site,
+                format_args!("in expansion of macro `{name}`"),
+                Level::Note,
+                max_width,
+            )?;
+        } else {
+            write_header(
+                out,
+                call_site,
+                format_args!("in expansion of macro `{name}`"),
+                Level::Note,
+            )?;
+        }
+    }
+
+    // Token-synthesis operand notes, skipping operands already visible in the snippets above.
+    let already_shown = |op: Span| {
+        same_line(span, op)
+            || span_covers(span, op)
+            || macro_frames
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| n <= 3 || idx == 0 || idx == n - 1)
+                .any(|(_, &(_, site))| same_line(site, op) || span_covers(site, op))
+    };
+
+    if let Some(parent) = span.parent {
+        match *parent.0 {
+            ExpansionData::Paste {
+                lhs,
+                rhs,
+                macro_frame,
+            } => {
+                let mut operands = Vec::new();
+                collect_paste_operands(lhs, macro_frame, &mut operands);
+                collect_paste_operands(rhs, macro_frame, &mut operands);
+                for op in operands {
+                    if !already_shown(op) {
+                        write_single(
+                            out,
+                            op,
+                            format_args!("pasted operand here"),
+                            Level::Note,
+                            max_width,
+                        )?;
+                    }
+                }
+            }
+            ExpansionData::Stringify {
+                arg: Some(arg_span),
+                ..
+            } if !already_shown(arg_span) => {
+                write_single(
+                    out,
+                    arg_span,
+                    format_args!("stringified from here"),
+                    Level::Note,
+                    max_width,
+                )?;
+            }
+            _ => {}
+        }
+    }
+
+    // Include stack as compact one-liners.
+    for site in include_frames {
+        write_header(out, site, format_args!("included from here"), Level::Note)?;
+    }
+
+    Ok(())
+}
+
+fn write_header(
+    out: &mut impl Write,
+    span: Span,
+    message: fmt::Arguments<'_>,
+    level: Level,
+) -> io::Result<()> {
     let line_starts = span.start.src.line_starts();
     let last_line = line_starts.len() - 2;
     let start_idx = (line_starts.partition_point(|&s| s <= span.start.offset) - 1).min(last_line);
@@ -220,7 +178,7 @@ fn write_header(out: &mut impl Write, span: Span, message: &str, level: Level) -
 fn write_single(
     out: &mut impl Write,
     span: Span,
-    message: &str,
+    message: fmt::Arguments<'_>,
     level: Level,
     max_width: usize,
 ) -> io::Result<()> {
@@ -286,76 +244,6 @@ fn write_single(
     Ok(())
 }
 
-fn write_diag(
-    out: &mut impl Write,
-    span: Span,
-    message: &str,
-    level: Level,
-    max_width: usize,
-) -> io::Result<()> {
-    write_single(out, span, message, level, max_width)?;
-
-    let mut macro_frames = Vec::new();
-    let mut include_frames = Vec::new();
-    for exp in span.ancestors() {
-        match *exp.0 {
-            ExpansionData::Macro { name, call_site } => macro_frames.push((name, call_site)),
-            ExpansionData::Include { include_site } => include_frames.push(include_site),
-            ExpansionData::Paste { .. } | ExpansionData::Stringify { .. } => unreachable!(),
-        }
-    }
-
-    // Token-synthesis operand notes (non-recursive so traces stay compact).
-    let enclosing_call = macro_frames.first().map(|&(_, site)| site);
-    if let Some(parent) = span.parent {
-        match *parent.0 {
-            ExpansionData::Paste {
-                lhs,
-                rhs,
-                macro_frame,
-            } => {
-                let mut operands = Vec::new();
-                collect_paste_operands(lhs, macro_frame, &mut operands);
-                collect_paste_operands(rhs, macro_frame, &mut operands);
-                for op in operands {
-                    write_operand_note(out, "pasted operand here", op, enclosing_call, max_width)?;
-                }
-            }
-            ExpansionData::Stringify {
-                arg: Some(arg_span),
-                ..
-            } => {
-                write_operand_note(
-                    out,
-                    "stringified from here",
-                    arg_span,
-                    enclosing_call,
-                    max_width,
-                )?;
-            }
-            _ => {}
-        }
-    }
-
-    // Macro expansion stack: full snippets up to depth 3; collapse middle frames beyond that.
-    let n = macro_frames.len();
-    for (idx, &(name, call_site)) in macro_frames.iter().enumerate() {
-        let msg = format!("in expansion of macro `{name}`");
-        if n <= 3 || idx == 0 || idx == n - 1 {
-            write_single(out, call_site, &msg, Level::Note, max_width)?;
-        } else {
-            write_header(out, call_site, &msg, Level::Note)?;
-        }
-    }
-
-    // Include stack as compact one-liners.
-    for site in include_frames {
-        write_header(out, site, "included from here", Level::Note)?;
-    }
-
-    Ok(())
-}
-
 fn collect_paste_operands(span: Span, frame: Expansion, out: &mut Vec<Span>) {
     if let Some(exp) = span.parent
         && let ExpansionData::Paste {
@@ -372,20 +260,14 @@ fn collect_paste_operands(span: Span, frame: Expansion, out: &mut Vec<Span>) {
     }
 }
 
-fn write_operand_note(
-    out: &mut impl Write,
-    msg: &str,
-    span: Span,
-    enclosing_call: Option<Span>,
-    max_width: usize,
-) -> io::Result<()> {
-    let same_line = enclosing_call
-        .is_some_and(|call| call.start.src == span.start.src && call.start.line == span.start.line);
-    if same_line {
-        write_header(out, span, msg, Level::Note)
-    } else {
-        write_single(out, span, msg, Level::Note, max_width)
-    }
+fn same_line(a: Span, b: Span) -> bool {
+    a.start.src == b.start.src && a.start.line == b.start.line
+}
+
+fn span_covers(outer: Span, inner: Span) -> bool {
+    outer.start.src == inner.start.src
+        && inner.start.offset >= outer.start.offset
+        && inner.start.offset + inner.len <= outer.start.offset + outer.len
 }
 
 struct WindowedLine {
@@ -489,6 +371,10 @@ fn push_segment(s: &str, chars: &mut Vec<char>, cols: &mut Vec<usize>, cur_col: 
         }
     }
 }
+
+static USE_COLOR: LazyLock<bool> = LazyLock::new(|| {
+    io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+});
 
 static TERMINAL_WIDTH: LazyLock<usize> = LazyLock::new(|| {
     if let Some((Width(w), _)) = terminal_size::terminal_size_of(io::stderr())

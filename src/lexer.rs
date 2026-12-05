@@ -203,10 +203,11 @@ impl Lexer {
             self.scratch.push(next);
         }
 
-        self.token_span().emit_fatal(&format!(
+        emit_fatal!(
+            self.token_span(),
             "missing terminating `{}` character",
             terminator as char
-        ));
+        );
     }
 
     /// Skips tokens in an inactive `#if` branch until the next `#` at the start of a
@@ -510,7 +511,10 @@ impl Lexer {
             }
         }
 
-        Span::new(self.token_location(), 2).emit_fatal("unterminated block comment")
+        emit_fatal!(
+            Span::new(self.token_location(), 2),
+            "unterminated block comment"
+        )
     }
 
     fn ident(&mut self) -> PpTokenKind {
@@ -609,8 +613,7 @@ impl Lexer {
             }
             if b == b'\n' {
                 self.offset = i;
-                self.token_span()
-                    .emit_fatal(&format!("newline in {} literal", kind.desc()));
+                emit_fatal!(self.token_span(), "newline in {} literal", kind.desc());
             }
             if b == b'\\' {
                 // Keep ordinary escapes (`\"`, `\n`, `\t`, ...) on the fast path;
@@ -638,8 +641,8 @@ impl Lexer {
         }
 
         self.offset = i;
-        self.token_span()
-            .emit_fatal(&format!("unterminated {} literal", kind.desc()))
+
+        emit_fatal!(self.token_span(), "unterminated {} literal", kind.desc())
     }
 
     #[cold]
@@ -649,8 +652,7 @@ impl Lexer {
 
         while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
             if next == b'\n' {
-                self.token_span()
-                    .emit_fatal(&format!("newline in {} literal", kind.desc()));
+                emit_fatal!(self.token_span(), "newline in {} literal", kind.desc());
             }
             self.advance(end, skipped);
 
@@ -661,8 +663,7 @@ impl Lexer {
             self.scratch.push(next);
         }
 
-        self.token_span()
-            .emit_fatal(&format!("unterminated {} literal", kind.desc()))
+        emit_fatal!(self.token_span(), "unterminated {} literal", kind.desc())
     }
 
     fn skip_inactive_line(&mut self) -> Option<()> {
@@ -709,8 +710,7 @@ impl Lexer {
 
         while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
             if next == b'\n' {
-                self.token_span()
-                    .emit_fatal(&format!("newline in {} literal", kind.desc()));
+                emit_fatal!(self.token_span(), "newline in {} literal", kind.desc());
             }
             self.advance(end, skipped);
 
@@ -720,8 +720,7 @@ impl Lexer {
             escaped = !escaped && next == b'\\';
         }
 
-        self.token_span()
-            .emit_fatal(&format!("unterminated {} literal", kind.desc()))
+        emit_fatal!(self.token_span(), "unterminated {} literal", kind.desc())
     }
 }
 
