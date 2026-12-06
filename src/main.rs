@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use badcc::{Lexer, Preprocessor, Whitespace};
+use badcc::{Lexer, Preprocessor, Whitespace, *};
 
 #[derive(Debug, Parser)]
 #[command(name = "badcc", about = "A Bad C compiler")]
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
 }
 
 fn preprocess_to_string(lexer: Lexer, include_dirs: &[PathBuf]) -> String {
-    let mut pp = Preprocessor::new(lexer, include_dirs);
+    let mut pp = Preprocessor::new(lexer, include_dirs, TargetOptions::X86_64_LINUX);
     let mut out = String::new();
     let mut chunk = Vec::new();
     let mut first = true;

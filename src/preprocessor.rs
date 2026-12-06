@@ -1,3 +1,4 @@
+mod consts;
 mod filestream;
 mod hideset;
 mod macros;
@@ -7,7 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind, Span, Whitespace,
+    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind, Span,
+    TargetOptions, Whitespace,
 };
 use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
@@ -28,16 +30,18 @@ pub struct Preprocessor {
     cond_stack: Vec<CondFrame>,
     include_dirs: Vec<PathBuf>,
     temp: Vec<ExpToken>,
+    target: TargetOptions,
 }
 
 impl Preprocessor {
-    pub fn new(root: Lexer, include_dirs: &[PathBuf]) -> Self {
+    pub fn new(root: Lexer, include_dirs: &[PathBuf], target: TargetOptions) -> Self {
         Self {
             source: TokenSource::new(FileStream::new(root)),
             ctx: MacroExpansionCtx::new(),
             cond_stack: Vec::new(),
             include_dirs: include_dirs.to_vec(),
             temp: Vec::new(),
+            target,
         }
     }
 
@@ -235,9 +239,7 @@ impl Preprocessor {
             &mut expr_tokens,
         );
 
-        let _ = (expr_tokens, dir_span);
-
-        todo!()
+        consts::parse(expr_tokens, dir_span, self.target)
     }
 
     fn skip_inactive_branch(&mut self) {
