@@ -36,12 +36,11 @@ fn main() -> ExitCode {
     let text = preprocess_to_vec(lexer, &cli.include_dirs);
     badcc::finish();
 
-    let write_res = match &cli.output {
-        Some(path) => fs::write(path, &text),
-        None => {
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&text).and_then(|()| stdout.flush())
-        }
+    let write_res = if let Some(path) = &cli.output {
+        fs::write(path, &text)
+    } else {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&text).and_then(|()| stdout.flush())
     };
     if let Err(err) = write_res {
         eprintln!("error: failed to write output: {err}");

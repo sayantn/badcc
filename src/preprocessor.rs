@@ -3,7 +3,7 @@ mod filestream;
 mod hideset;
 mod macros;
 
-use std::fmt::Write;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 

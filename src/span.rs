@@ -3,7 +3,7 @@ mod diag;
 use std::cell::{Cell, RefCell};
 use std::fmt::{self, Debug, Formatter};
 use std::hash::Hash;
-use std::io::{self, Write};
+use std::io::{self, Write as _};
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};

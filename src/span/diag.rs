@@ -1,10 +1,10 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::sync::LazyLock;
 use std::{env, fmt};
 
 use anstyle::{AnsiColor, Color, Style};
 use terminal_size::Width;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthChar as _;
 
 use super::{Expansion, ExpansionData, Span};
 
