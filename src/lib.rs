@@ -29,12 +29,14 @@
 #[macro_use]
 mod span;
 
+mod int;
 mod intern;
 mod lexer;
 mod preprocessor;
 mod target;
 mod token;
 
+pub use int::*;
 pub use intern::*;
 pub use lexer::Lexer;
 pub use preprocessor::*;
