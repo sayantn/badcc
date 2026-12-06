@@ -1,10 +1,3 @@
-#![deny(
-    clippy::cast_possible_truncation,
-    clippy::cast_lossless,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss
-)]
-
 use std::iter::Peekable;
 
 use crate::{
@@ -12,7 +5,169 @@ use crate::{
     TypeLayout,
 };
 
+pub(crate) fn parse(
+    tokens: impl IntoIterator<Item = PpToken>,
+    span: Span,
+    target: TargetOptions,
+) -> bool {
+    let mut iter = tokens.into_iter().peekable();
+
+    let Some(result) = parse_expr(&mut iter, 0, true, target) else {
+        emit_fatal!(span, "#if with no expression");
+    };
+
+    if let Some(&token) = iter.peek() {
+        let span = token.span;
+        match token.kind {
+            PpTokenKind::Punct(Punct::RParen) => {
+                emit_fatal!(span, "unmatched `)` in preprocessor expression");
+            }
+            PpTokenKind::Punct(Punct::Colon) => {
+                emit_fatal!(span, "`:` without preceding `?`");
+            }
+            PpTokenKind::Ident(_)
+            | PpTokenKind::Number(_)
+            | PpTokenKind::Quoted(QuotedKind::Char | QuotedKind::WideChar, _)
+            | PpTokenKind::Punct(Punct::LParen | Punct::Bang | Punct::Tilde) => {
+                emit_fatal!(span, "missing binary operator before token `{token}`");
+            }
+            _ => emit_fatal!(span, "`{token}` is not allowed in preprocessor expressions"),
+        }
+    }
+
+    !result.is_zero()
+}
+
+fn parse_expr(
+    tokens: &mut Peekable<impl Iterator<Item = PpToken>>,
+    min_bp: u8,
+    eval: bool,
+    target: TargetOptions,
+) -> Option<TargetInt> {
+    let size = target.long().size();
+    let token = tokens.next()?;
+    let span = token.span;
+
+    let mut lhs = match token.kind {
+        PpTokenKind::Ident(_) => TargetInt::zero(size, true),
+        PpTokenKind::Number(number) => eval_int_literal(number.as_str().as_bytes(), span, size),
+        PpTokenKind::Quoted(kind, data) if kind.is_char() => {
+            let c = eval_char_literal(data.as_bytes(), kind.is_wide(), span, target);
+            c.cast(size, c.is_signed())
+        }
+        PpTokenKind::Quoted(_, _) => {
+            emit_fatal!(span, "invalid token in preprocessor expression");
+        }
+        PpTokenKind::Punct(Punct::LParen) => {
+            if matches!(
+                tokens.peek().map(|t| t.kind),
+                Some(PpTokenKind::Punct(Punct::RParen))
+            ) {
+                emit_fatal!(span, "missing expression between `(` and `)`");
+            }
+            let Some(inner) = parse_expr(tokens, 0, eval, target) else {
+                emit_fatal!(span, "missing `)` in expression");
+            };
+            match tokens.next().map(|t| t.kind) {
+                Some(PpTokenKind::Punct(Punct::RParen)) => inner,
+                _ => emit_fatal!(span, "missing `)` in expression"),
+            }
+        }
+        PpTokenKind::Punct(punct @ (Punct::Plus | Punct::Minus | Punct::Bang | Punct::Tilde)) => {
+            let Some(rhs) = parse_expr(tokens, 21, eval, target) else {
+                emit_fatal!(span, "operator `{punct}` has no right operand");
+            };
+            match punct {
+                Punct::Plus => rhs,
+                Punct::Minus => {
+                    let (val, ov) = rhs.overflowing_neg();
+                    if eval && rhs.is_signed() && ov {
+                        emit_warn!(span, "integer overflow in preprocessor expression");
+                    }
+                    val
+                }
+                Punct::Bang => TargetInt::from_bool(rhs.is_zero(), size, true),
+                Punct::Tilde => rhs.bitnot(),
+                _ => unreachable!(),
+            }
+        }
+        PpTokenKind::Punct(punct)
+            if BinaryOp::from_punct(punct).is_some() || punct == Punct::Question =>
+        {
+            emit_fatal!(span, "operator `{punct}` has no left operand");
+        }
+        PpTokenKind::Punct(Punct::Colon) => emit_fatal!(span, "expected expression before `:`"),
+        PpTokenKind::Punct(Punct::RParen) => emit_fatal!(span, "missing `(` in expression"),
+        _ => emit_fatal!(
+            span,
+            "token `{token}` is not valid in preprocessor expressions"
+        ),
+    };
+
+    while let Some(&token) = tokens.peek() {
+        let PpTokenKind::Punct(punct) = token.kind else {
+            break;
+        };
+
+        if punct == Punct::Question {
+            if min_bp > 1 {
+                break;
+            }
+
+            let span = tokens.next().unwrap().span;
+            let cond = !lhs.is_zero();
+
+            let Some(then_val) = parse_expr(tokens, 0, eval && cond, target) else {
+                emit_fatal!(span, "operator `?` has no right operand");
+            };
+            let Some(PpToken {
+                kind: PpTokenKind::Punct(Punct::Colon),
+                span,
+                ..
+            }) = tokens.next()
+            else {
+                emit_fatal!(span, "`?` without following `:`");
+            };
+            let Some(else_val) = parse_expr(tokens, 1, eval && !cond, target) else {
+                emit_fatal!(span, "operator `:` has no right operand");
+            };
+
+            let signed = then_val.is_signed() && else_val.is_signed();
+            lhs = (if cond { then_val } else { else_val }).cast(size, signed);
+            continue;
+        }
+
+        let Some(op) = BinaryOp::from_punct(punct) else {
+            break;
+        };
+
+        let priority = op.priority();
+        if priority < min_bp {
+            break;
+        }
+
+        let span = tokens.next().unwrap().span;
+
+        let rhs_eval = match op {
+            BinaryOp::LogicalAnd => eval && !lhs.is_zero(),
+            BinaryOp::LogicalOr => eval && lhs.is_zero(),
+            _ => eval,
+        };
+        let Some(rhs) = parse_expr(tokens, priority + 1, rhs_eval, target) else {
+            emit_fatal!(span, "operator `{punct}` has no right operand");
+        };
+
+        lhs = process(op, span, lhs, rhs, eval);
+    }
+
+    Some(lhs)
+}
+
 fn eval_int_literal(number: &[u8], span: Span, size: Size) -> TargetInt {
+    if number.contains(&b'.') {
+        emit_fatal!(span, "floating point literal in preprocessor expression");
+    }
+
     let (mut number, radix) = if let Some(rest) = number
         .strip_prefix(b"0x")
         .or_else(|| number.strip_prefix(b"0X"))
@@ -73,22 +228,16 @@ fn eval_int_literal(number: &[u8], span: Span, size: Size) -> TargetInt {
 }
 
 fn check_suffix(suffix: &[u8]) -> Option<bool> {
-    const VALID_UNSIGNED_SUFFICES: &[&[u8]] = &[b"u", b"ul", b"lu"];
-    const VALID_SIGNED_SUFFICES: &[&[u8]] = &[b"", b"l"];
-
-    if VALID_SIGNED_SUFFICES
-        .iter()
-        .any(|&valid| suffix.eq_ignore_ascii_case(valid))
-    {
-        Some(true)
-    } else if VALID_UNSIGNED_SUFFICES
-        .iter()
-        .any(|&valid| suffix.eq_ignore_ascii_case(valid))
-    {
-        Some(false)
-    } else {
-        None
+    let mut has_u = false;
+    let mut has_l = false;
+    for &b in suffix {
+        match b {
+            b'u' | b'U' if !has_u => has_u = true,
+            b'l' | b'L' if !has_l => has_l = true,
+            _ => return None,
+        }
     }
+    Some(!has_u)
 }
 
 fn eval_char_literal(
@@ -121,10 +270,7 @@ fn eval_char_literal(
         }
 
         if count > 1 {
-            emit_warn!(
-                span,
-                "multi-character literal cannot have an encoding prefix"
-            );
+            emit_warn!(span, "multi-character wide character constant");
         }
 
         TargetInt::from_u64_trunc(u64::from(last), size, signed)
@@ -391,178 +537,4 @@ fn process(op: BinaryOp, span: Span, lhs: TargetInt, rhs: TargetInt, eval: bool)
             }
         }
     }
-}
-
-fn parse_expr(
-    tokens: &mut Peekable<impl Iterator<Item = PpToken>>,
-    min_bp: u8,
-    eval: bool,
-    target: TargetOptions,
-) -> Option<TargetInt> {
-    let size = target.long().size();
-    let token = tokens.next()?;
-    let span = token.span;
-
-    let mut lhs = match token.kind {
-        PpTokenKind::Ident(_) => TargetInt::zero(size, true),
-        PpTokenKind::Number(number) => eval_int_literal(number.as_str().as_bytes(), span, size),
-        PpTokenKind::Quoted(kind, data) if kind.is_char() => {
-            let c = eval_char_literal(data.as_bytes(), kind.is_wide(), span, target);
-            c.cast(size, c.is_signed())
-        }
-        PpTokenKind::Quoted(_, _) => {
-            emit_fatal!(span, "invalid token in preprocessor expression");
-        }
-        PpTokenKind::Punct(Punct::LParen) => {
-            if matches!(
-                tokens.peek().map(|t| t.kind),
-                Some(PpTokenKind::Punct(Punct::RParen))
-            ) {
-                emit_fatal!(span, "missing expression between `(` and `)`");
-            }
-            let Some(inner) = parse_expr(tokens, 0, eval, target) else {
-                emit_fatal!(span, "missing `)` in expression");
-            };
-            match tokens.next().map(|t| t.kind) {
-                Some(PpTokenKind::Punct(Punct::RParen)) => inner,
-                _ => emit_fatal!(span, "missing `)` in expression"),
-            }
-        }
-        PpTokenKind::Punct(punct @ (Punct::Plus | Punct::Minus | Punct::Bang | Punct::Tilde)) => {
-            let Some(rhs) = parse_expr(tokens, 21, eval, target) else {
-                emit_fatal!(span, "operator `{punct}` has no right operand");
-            };
-            match punct {
-                Punct::Plus => rhs,
-                Punct::Minus => {
-                    let (val, ov) = rhs.overflowing_neg();
-                    if eval && rhs.is_signed() && ov {
-                        emit_warn!(span, "integer overflow in preprocessor expression");
-                    }
-                    val
-                }
-                Punct::Bang => TargetInt::from_bool(rhs.is_zero(), size, true),
-                Punct::Tilde => rhs.bitnot(),
-                _ => unreachable!(),
-            }
-        }
-        PpTokenKind::Punct(
-            punct @ (Punct::Star
-            | Punct::Slash
-            | Punct::Percent
-            | Punct::Shl
-            | Punct::Shr
-            | Punct::Lt
-            | Punct::Le
-            | Punct::Gt
-            | Punct::Ge
-            | Punct::EqEq
-            | Punct::BangEq
-            | Punct::Amp
-            | Punct::Caret
-            | Punct::Pipe
-            | Punct::AmpAmp
-            | Punct::PipePipe
-            | Punct::Question),
-        ) => {
-            emit_fatal!(span, "operator `{punct}` has no left operand");
-        }
-        PpTokenKind::Punct(Punct::Colon) => emit_fatal!(span, "expected expression before `:`"),
-        PpTokenKind::Punct(Punct::RParen) => emit_fatal!(span, "missing `(` in expression"),
-        _ => emit_fatal!(
-            span,
-            "token `{token}` is not valid in preprocessor expressions"
-        ),
-    };
-
-    while let Some(&token) = tokens.peek() {
-        let PpTokenKind::Punct(punct) = token.kind else {
-            break;
-        };
-
-        if punct == Punct::Question {
-            if min_bp > 1 {
-                break;
-            }
-
-            let span = tokens.next().unwrap().span;
-            let cond = !lhs.is_zero();
-
-            let Some(then_val) = parse_expr(tokens, 0, eval && cond, target) else {
-                emit_fatal!(span, "operator `?` has no right operand");
-            };
-            let Some(PpToken {
-                kind: PpTokenKind::Punct(Punct::Colon),
-                span,
-                ..
-            }) = tokens.next()
-            else {
-                emit_fatal!(span, "`?` without following `:`");
-            };
-            let Some(else_val) = parse_expr(tokens, 1, eval && !cond, target) else {
-                emit_fatal!(span, "operator `:` has no right operand");
-            };
-
-            let signed = then_val.is_signed() && else_val.is_signed();
-            lhs = (if cond { then_val } else { else_val }).cast(size, signed);
-            continue;
-        }
-
-        let Some(op) = BinaryOp::from_punct(punct) else {
-            break;
-        };
-
-        let priority = op.priority();
-        if priority < min_bp {
-            break;
-        }
-
-        let span = tokens.next().unwrap().span;
-
-        let rhs_eval = match op {
-            BinaryOp::LogicalAnd => eval && !lhs.is_zero(),
-            BinaryOp::LogicalOr => eval && lhs.is_zero(),
-            _ => eval,
-        };
-        let Some(rhs) = parse_expr(tokens, priority + 1, rhs_eval, target) else {
-            emit_fatal!(span, "operator `{punct}` has no right operand");
-        };
-
-        lhs = process(op, span, lhs, rhs, eval);
-    }
-
-    Some(lhs)
-}
-
-pub(crate) fn parse(
-    tokens: impl IntoIterator<Item = PpToken>,
-    span: Span,
-    target: TargetOptions,
-) -> bool {
-    let mut iter = tokens.into_iter().peekable();
-
-    let Some(result) = parse_expr(&mut iter, 0, true, target) else {
-        emit_fatal!(span, "#if with no expression");
-    };
-
-    if let Some(&token) = iter.peek() {
-        let span = token.span;
-        match token.kind {
-            PpTokenKind::Punct(Punct::RParen) => {
-                emit_fatal!(span, "unmatched `)` in preprocessor expression");
-            }
-            PpTokenKind::Punct(Punct::Colon) => {
-                emit_fatal!(span, "`:` without preceding `?`");
-            }
-            PpTokenKind::Ident(_)
-            | PpTokenKind::Number(_)
-            | PpTokenKind::Quoted(QuotedKind::Char | QuotedKind::WideChar, _)
-            | PpTokenKind::Punct(Punct::LParen | Punct::Bang | Punct::Tilde) => {
-                emit_fatal!(span, "missing binary operator before token `{token}`");
-            }
-            _ => emit_fatal!(span, "`{token}` is not allowed in preprocessor expressions"),
-        }
-    }
-
-    !result.is_zero()
 }

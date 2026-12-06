@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -6,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use badcc::{Lexer, Preprocessor, Whitespace, *};
+use badcc::{Lexer, Preprocessor, Whitespace, TargetOptions};
 
 #[derive(Debug, Parser)]
 #[command(name = "badcc", about = "A Bad C compiler")]
@@ -34,16 +33,14 @@ fn main() -> ExitCode {
         }
     };
 
-    let text = preprocess_to_string(lexer, &cli.include_dirs);
+    let text = preprocess_to_vec(lexer, &cli.include_dirs);
     badcc::finish();
 
     let write_res = match &cli.output {
         Some(path) => fs::write(path, &text),
         None => {
             let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(text.as_bytes())
-                .and_then(|()| stdout.flush())
+            stdout.write_all(&text).and_then(|()| stdout.flush())
         }
     };
     if let Err(err) = write_res {
@@ -54,9 +51,9 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn preprocess_to_string(lexer: Lexer, include_dirs: &[PathBuf]) -> String {
+fn preprocess_to_vec(lexer: Lexer, include_dirs: &[PathBuf]) -> Vec<u8> {
     let mut pp = Preprocessor::new(lexer, include_dirs, TargetOptions::X86_64_LINUX);
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut chunk = Vec::new();
     let mut first = true;
 
@@ -65,17 +62,17 @@ fn preprocess_to_string(lexer: Lexer, include_dirs: &[PathBuf]) -> String {
             if !first {
                 match tok.whitespace {
                     Whitespace::None => {}
-                    Whitespace::Space => out.push(' '),
-                    Whitespace::Newline => out.push('\n'),
+                    Whitespace::Space => out.push(b' '),
+                    Whitespace::Newline => out.push(b'\n'),
                 }
             }
             first = false;
-            let _ = write!(out, "{tok}");
+            tok.kind.write_bytes(&mut out);
         }
     }
 
     if !out.is_empty() {
-        out.push('\n');
+        out.push(b'\n');
     }
     out
 }

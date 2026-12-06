@@ -1,7 +1,7 @@
 use std::fmt::{self, Debug, Display, Formatter, Write};
 use std::hash::Hash;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
-use std::{mem, slice};
+use std::mem;
 
 use crate::{Ident, PpNumber, QuotedData, Span};
 
@@ -14,27 +14,27 @@ pub enum QuotedKind {
 }
 
 impl QuotedKind {
-    pub fn is_string(self) -> bool {
+    pub const fn is_string(self) -> bool {
         matches!(self, Self::String | Self::WideString)
     }
 
-    pub fn is_char(self) -> bool {
+    pub const fn is_char(self) -> bool {
         matches!(self, Self::Char | Self::WideChar)
     }
 
-    pub fn is_wide(self) -> bool {
+    pub const fn is_wide(self) -> bool {
         matches!(self, Self::WideChar | Self::WideString)
     }
 
-    pub fn terminator(self) -> u8 {
+    pub const fn terminator(self) -> u8 {
         if self.is_char() { b'\'' } else { b'"' }
     }
 
-    pub fn prefix(self) -> &'static [u8] {
+    pub const fn prefix(self) -> &'static [u8] {
         if self.is_wide() { b"L" } else { b"" }
     }
 
-    pub fn desc(self) -> &'static str {
+    pub const fn desc(self) -> &'static str {
         match self {
             Self::Char => "character",
             Self::WideChar => "wide character",
@@ -138,7 +138,7 @@ pub enum PpTokenKind {
 
 impl PpTokenKind {
     pub fn write_bytes(self, out: &mut Vec<u8>) {
-        let bytes = match &self {
+        let bytes = match self {
             Self::Ident(ident) => ident.as_str().as_bytes(),
             Self::Number(number) => number.as_str().as_bytes(),
             Self::Quoted(kind, data) => {
@@ -151,7 +151,10 @@ impl PpTokenKind {
             Self::Punct(punct) => punct.as_str().as_bytes(),
             Self::Pound => b"#",
             Self::DoublePound => b"##",
-            Self::Misc(byte) => slice::from_ref(byte),
+            Self::Misc(byte) => {
+                out.push(byte);
+                return;
+            }
         };
 
         out.extend_from_slice(bytes);
@@ -168,9 +171,9 @@ impl Display for PpTokenKind {
             Self::DoublePound => f.write_str("##"),
             Self::Quoted(kind, data) => {
                 if kind.is_wide() {
-                    f.write_str("L")?;
+                    f.write_char('L')?;
                 }
-                let term = kind.terminator() as char;
+                let term = char::from(kind.terminator());
                 f.write_char(term)?;
                 for chunk in data.as_bytes().utf8_chunks() {
                     f.write_str(chunk.valid())?;
@@ -182,7 +185,7 @@ impl Display for PpTokenKind {
             }
             Self::Misc(b) => {
                 if b.is_ascii_graphic() {
-                    f.write_char(b as char)
+                    f.write_char(char::from(b))
                 } else {
                     write!(f, "{}", b.escape_ascii())
                 }

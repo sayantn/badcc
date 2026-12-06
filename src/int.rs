@@ -106,7 +106,7 @@ impl TargetInt {
         self.signed && (self.raw & self.size.sign_bit()) != 0
     }
 
-    /// C integer conversion to `(width, signed)` using two's-complement wrap on narrowing.
+    /// C integer conversion to `(size, signed)` using two's-complement wrap on narrowing.
     pub const fn cast(self, size: Size, signed: bool) -> Self {
         let extended = if self.signed {
             self.sign_extended().cast_unsigned()
@@ -219,15 +219,17 @@ impl TargetInt {
     }
 
     pub const fn overflowing_shl(self, rhs: Self) -> (Self, bool) {
-        let ov = rhs.raw >= self.size.bits() as u64;
-        let amt = rhs.raw & self.size.mask();
+        let bits = self.size.bits() as u64;
+        let ov = rhs.raw >= bits;
+        let amt = rhs.raw & (bits - 1);
         let raw = (self.raw << amt) & self.size.mask();
         (Self { raw, ..self }, ov)
     }
 
     pub const fn overflowing_shr(self, rhs: Self) -> (Self, bool) {
-        let ov = rhs.raw >= self.size.bits() as u64;
-        let amt = rhs.raw & self.size.mask();
+        let bits = self.size.bits() as u64;
+        let ov = rhs.raw >= bits;
+        let amt = rhs.raw & (bits - 1);
         let raw = if self.signed {
             (self.sign_extended() >> amt).cast_unsigned() & self.size.mask()
         } else {
@@ -244,7 +246,7 @@ impl TargetInt {
     }
 
     pub const fn bitand(self, rhs: Self) -> Self {
-        assert!(self.size.bits() == rhs.size.bits() && self.signed == rhs.signed);
+        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
         Self {
             raw: self.raw & rhs.raw,
             ..self
@@ -252,7 +254,7 @@ impl TargetInt {
     }
 
     pub const fn bitor(self, rhs: Self) -> Self {
-        assert!(self.size.bits() == rhs.size.bits() && self.signed == rhs.signed);
+        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
         Self {
             raw: self.raw | rhs.raw,
             ..self
@@ -260,7 +262,7 @@ impl TargetInt {
     }
 
     pub const fn bitxor(self, rhs: Self) -> Self {
-        assert!(self.size.bits() == rhs.size.bits() && self.signed == rhs.signed);
+        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
         Self {
             raw: self.raw ^ rhs.raw,
             ..self

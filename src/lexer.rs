@@ -206,7 +206,7 @@ impl Lexer {
         emit_fatal!(
             self.token_span(),
             "missing terminating `{}` character",
-            terminator as char
+            char::from(terminator)
         );
     }
 

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::iter;
+use std::iter::{self, zip};
 use std::ops::Index;
 
 use hashbrown::HashMap;
@@ -16,7 +16,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub(super) struct Macro {
-    num_params: Option<usize>,
+    params: Option<Box<[Ident]>>,
     body: Box<[MacroToken]>,
     pub(super) span: Span,
 }
@@ -25,7 +25,7 @@ impl Macro {
     pub(super) fn parse(stream: &mut impl Iterator<Item = PpToken>, span: Span) -> Self {
         let Some(next_token) = stream.next() else {
             return Self {
-                num_params: None,
+                params: None,
                 body: Box::default(),
                 span,
             };
@@ -36,7 +36,7 @@ impl Macro {
             let body = parse_macro_body(stream, Some(&params));
 
             return Self {
-                num_params: Some(params.len()),
+                params: Some(params),
                 body,
                 span,
             };
@@ -49,10 +49,18 @@ impl Macro {
         let body = parse_macro_body(&mut iter::once(next_token).chain(stream), None);
 
         Self {
-            num_params: None,
+            params: None,
             body,
             span,
         }
+    }
+
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.body.len() == other.body.len()
+            && zip(&self.body, &other.body)
+                .enumerate()
+                .all(|(i, (a, b))| a.is_same(*b, i > 0))
     }
 }
 
@@ -94,7 +102,7 @@ impl MacroExpansionCtx {
             && let Some(macro_) = self.macros.get(&name)
             && !self.is_hidden(token.hideset, name)
         {
-            let (args, rparen_hs) = if let Some(num_params) = macro_.num_params {
+            let (args, rparen_hs) = if let Some(params) = &macro_.params {
                 let Some(lparen) = source.peek().filter(|t| t.kind == Punct(LParen)) else {
                     return Some(token);
                 };
@@ -103,10 +111,10 @@ impl MacroExpansionCtx {
                 let (mut args, rparen) = parse_args(source, lparen.span);
                 token.span = token.span.merge(rparen.span);
 
-                if num_params == 0 && args.len() == 1 && args[0].is_empty() {
+                if params.is_empty() && args.len() == 1 && args[0].is_empty() {
                     args.clear();
                 }
-                check_arity(name, macro_.span, token.span, num_params, args.len());
+                check_arity(name, macro_.span, token.span, params.len(), args.len());
 
                 (args, Some(rparen.hideset))
             } else {
@@ -200,7 +208,7 @@ impl MacroExpansionCtx {
                 out[chain_start].whitespace = first_ws;
             }
 
-            while let Some(&MacroToken::Paste(paste_span)) = macro_.body.get(i) {
+            while let Some(&MacroToken::Paste(_, paste_span)) = macro_.body.get(i) {
                 i += 1;
 
                 let rhs_op = macro_.body[i];
@@ -295,7 +303,7 @@ impl MacroExpansionCtx {
                 });
                 out.extend_from_slice(expanded);
             }
-            MacroToken::Stringify(arg) => {
+            MacroToken::Stringify(arg, _) => {
                 let raw = &raw_args[arg.idx];
                 let arg_span = match raw {
                     [] => None,
@@ -305,7 +313,7 @@ impl MacroExpansionCtx {
                 let span = arg.span.enter_stringify(arg_span, exp_frame.get());
                 out.push(stringify_tokens(raw, span));
             }
-            MacroToken::Paste(_) => unreachable!(),
+            MacroToken::Paste(_, _) => unreachable!(),
         }
     }
 
@@ -382,19 +390,35 @@ struct MacroParam {
 
 #[derive(Debug, Clone, Copy)]
 enum MacroToken {
-    Token(PpToken),        // literal token
-    Param(MacroParam),     // normal parameter (needs pre-expansion)
-    RawParam(MacroParam),  // parameter adjacent to `##` (unexpanded)
-    Stringify(MacroParam), // `#param`
-    Paste(Span),           // `##`
+    Token(PpToken),                    // literal token
+    Param(MacroParam),                 // normal parameter (needs pre-expansion)
+    RawParam(MacroParam),              // parameter adjacent to `##` (unexpanded)
+    Stringify(MacroParam, Whitespace), // `#param`
+    Paste(Whitespace, Span),           // `##`
 }
 
 impl MacroToken {
     fn whitespace(self) -> Whitespace {
         match self {
             Self::Token(tok) => tok.whitespace,
-            Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg) => arg.whitespace,
-            Self::Paste(_) => unreachable!(),
+            Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.whitespace,
+            Self::Paste(whitespace, _) => whitespace,
+        }
+    }
+
+    fn is_same(self, other: Self, check_ws: bool) -> bool {
+        if check_ws && self.whitespace().is_space() != other.whitespace().is_space() {
+            return false;
+        }
+
+        match (self, other) {
+            (Self::Token(a), Self::Token(b)) => a.kind == b.kind,
+            (Self::Param(a), Self::Param(b)) | (Self::RawParam(a), Self::RawParam(b)) => {
+                a.idx == b.idx
+            }
+            (Self::Stringify(a, wsa), Self::Stringify(b, wsb)) => a.idx == b.idx && wsa == wsb,
+            (Self::Paste(_, _), Self::Paste(_, _)) => true,
+            _ => false,
         }
     }
 }
@@ -504,11 +528,14 @@ fn parse_macro_body(
                 if let Some(next) = stream.next()
                     && let Some(idx) = param_idx(next)
                 {
-                    body.push(MacroToken::Stringify(MacroParam {
-                        idx,
-                        whitespace: token.whitespace,
-                        span: token.span.merge(next.span),
-                    }));
+                    body.push(MacroToken::Stringify(
+                        MacroParam {
+                            idx,
+                            whitespace: token.whitespace,
+                            span: token.span.merge(next.span),
+                        },
+                        next.whitespace,
+                    ));
                 } else {
                     emit_fatal!(token.span, "`#` is not followed by a macro parameter")
                 }
@@ -518,12 +545,12 @@ fn parse_macro_body(
                     token.span,
                     "`##` cannot appear at either end of a macro expansion"
                 ),
-                Some(MacroToken::Paste(_)) => {}
+                Some(MacroToken::Paste(_, _)) => {}
                 Some(last) => {
                     if let MacroToken::Param(arg) = *last {
                         *last = MacroToken::RawParam(arg);
                     }
-                    body.push(MacroToken::Paste(token.span));
+                    body.push(MacroToken::Paste(token.whitespace, token.span));
                 }
             },
             _ if let Some(idx) = param_idx(token) => {
@@ -532,7 +559,7 @@ fn parse_macro_body(
                     whitespace: token.whitespace,
                     span: token.span,
                 };
-                if matches!(body.last(), Some(MacroToken::Paste(_))) {
+                if matches!(body.last(), Some(MacroToken::Paste(_, _))) {
                     body.push(MacroToken::RawParam(arg));
                 } else {
                     body.push(MacroToken::Param(arg));
@@ -542,7 +569,7 @@ fn parse_macro_body(
         }
     }
 
-    if let Some(&MacroToken::Paste(span)) = body.last() {
+    if let Some(&MacroToken::Paste(_, span)) = body.last() {
         emit_fatal!(
             span,
             "`##` cannot appear at either end of a macro expansion"

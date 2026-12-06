@@ -2,6 +2,7 @@
     unreachable_pub,
     unused_macro_rules,
     unused_qualifications,
+    clippy::cognitive_complexity,
     clippy::pedantic,
     clippy::allow_attributes,
     clippy::clone_on_ref_ptr,
@@ -23,9 +24,11 @@
     clippy::must_use_candidate,
     clippy::return_self_not_must_use,
     clippy::struct_excessive_bools,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    clippy::doc_markdown
 )]
 
+// this has to be first because everything else uses the `emit_*` macros
 #[macro_use]
 mod span;
 

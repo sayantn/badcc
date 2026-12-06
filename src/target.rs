@@ -41,7 +41,7 @@ impl Size {
 
     pub const fn try_from_bytes(bytes: u8) -> Option<Self> {
         if bytes.is_power_of_two() && bytes <= Self::B8.bytes() {
-            // SAFETY: `bytes` is a power of two in `1..=16`, matching a valid `Pow2`
+            // SAFETY: `bytes` is a power of two in `1..=8`, matching a valid `Pow2`
             // discriminant, and `Size` is `#[repr(transparent)]` over `#[repr(u8)]` `Pow2`.
             Some(unsafe { mem::transmute::<u8, Self>(bytes) })
         } else {
@@ -52,12 +52,12 @@ impl Size {
     /// # Panics
     /// Panics if `bytes` is not a power of two in `1..=8`.
     pub const fn from_bytes(bytes: u8) -> Self {
-        Self::try_from_bytes(bytes).expect("size must be a power of two in 1..=16 bytes")
+        Self::try_from_bytes(bytes).expect("size must be a power of two in 1..=8 bytes")
     }
 
     pub const fn try_from_bits(bits: u8) -> Option<Self> {
-        if bits.is_power_of_two() && bits >= 8 {
-            // SAFETY: Every `u8` power of two >= 8 is in `{8, 16, 32, 64}`, so
+        if bits.is_power_of_two() && bits >= 8 && bits <= Self::B8.bits() {
+            // SAFETY: Every `u8` power of two in 8..=64 is in `{8, 16, 32, 64}`, so
             // `bits >> 3` is in `{1, 2, 4, 8}`, matching a valid `Pow2` discriminant.
             Some(unsafe { mem::transmute::<u8, Self>(bits >> 3) })
         } else {
@@ -68,7 +68,7 @@ impl Size {
     /// # Panics
     /// Panics if `bits` is not a power of two in `8..=64`.
     pub const fn from_bits(bits: u8) -> Self {
-        Self::try_from_bits(bits).expect("size must be a power of two in 8..=128 bits")
+        Self::try_from_bits(bits).expect("size must be a power of two in 8..=64 bits")
     }
 
     pub const fn bytes(self) -> u8 {
@@ -183,7 +183,6 @@ impl std::error::Error for TargetError {}
 /// Unvalidated target configuration. Construct directly or via `..existing.to_builder()`,
 /// then call [`Self::build`] or [`Self::try_build`] to produce a validated [`TargetOptions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct TargetOptionsBuilder {
     pub endian: Endian,
     pub char_signed: bool,
@@ -203,9 +202,9 @@ pub struct TargetOptionsBuilder {
 }
 
 impl TargetOptionsBuilder {
-    const fn int_layout(&self, rank: IntRank) -> TypeLayout {
+    const fn int_layout(self, rank: IntRank) -> TypeLayout {
         match rank {
-            IntRank::Char => TypeLayout::natural(Size::B1),
+            IntRank::Char => TypeLayout::CHAR,
             IntRank::Short => self.short,
             IntRank::Int => self.int,
             IntRank::Long => self.long,
@@ -343,35 +342,35 @@ impl TargetOptions {
         TypeLayout::new(Size::B8, self.0.double_align)
     }
 
-    pub const fn wchar_rank(&self) -> IntRank {
+    pub const fn wchar_rank(self) -> IntRank {
         self.0.wchar_rank
     }
 
-    pub const fn wchar_t(&self) -> TypeLayout {
+    pub const fn wchar_t(self) -> TypeLayout {
         self.0.int_layout(self.0.wchar_rank)
     }
 
-    pub const fn wchar_signed(&self) -> bool {
+    pub const fn wchar_signed(self) -> bool {
         self.0.wchar_signed
     }
 
-    pub const fn size_rank(&self) -> IntRank {
+    pub const fn size_rank(self) -> IntRank {
         self.0.size_rank
     }
 
-    pub const fn size_t(&self) -> TypeLayout {
+    pub const fn size_t(self) -> TypeLayout {
         self.0.int_layout(self.0.size_rank)
     }
 
-    pub const fn ptrdiff_rank(&self) -> IntRank {
+    pub const fn ptrdiff_rank(self) -> IntRank {
         self.0.ptrdiff_rank
     }
 
-    pub const fn ptrdiff_t(&self) -> TypeLayout {
+    pub const fn ptrdiff_t(self) -> TypeLayout {
         self.0.int_layout(self.0.ptrdiff_rank)
     }
 
-    pub const fn int_layout(&self, rank: IntRank) -> TypeLayout {
+    pub const fn int_layout(self, rank: IntRank) -> TypeLayout {
         self.0.int_layout(rank)
     }
 }

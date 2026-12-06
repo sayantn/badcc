@@ -15,6 +15,8 @@ use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
 use macros::{Macro, MacroExpansionCtx};
 
+use hashbrown::hash_map::Entry;
+
 #[derive(Debug, Clone, Copy)]
 struct CondFrame {
     span: Span,
@@ -129,12 +131,23 @@ impl Preprocessor {
         if name == Ident::DEFINED {
             emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
         }
+        if macros::is_builtin(name) {
+            emit_fatal!(name_tok.span, "redefining builtin macro");
+        }
 
         let macro_ = Macro::parse(&mut self.source.inner_mut().in_line(), name_tok.span);
 
-        if let Some(prev) = self.ctx.macros.insert(name, macro_) {
-            emit_warn!(name_tok.span, "redefinition of macro `{name}`");
-            emit_note!(prev.span, "previous definition was here");
+        match self.ctx.macros.entry(name) {
+            Entry::Vacant(slot) => {
+                slot.insert(macro_);
+            }
+            Entry::Occupied(mut slot) => {
+                if !slot.get().is_same(&macro_) {
+                    emit_err!(name_tok.span, "redefinition of macro `{name}`");
+                    emit_note!(slot.get().span, "previous definition was here");
+                }
+                slot.insert(macro_);
+            }
         }
     }
 
@@ -147,6 +160,9 @@ impl Preprocessor {
         };
         if name == Ident::DEFINED {
             emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
+        }
+        if macros::is_builtin(name) {
+            emit_fatal!(name_tok.span, "undefining builtin macro")
         }
 
         self.ctx.macros.remove(&name);
@@ -163,7 +179,7 @@ impl Preprocessor {
         };
         self.warn_trailing_tokens(dir_name.as_str());
 
-        let cond = self.ctx.macros.contains_key(&name) ^ invert;
+        let cond = self.ctx.is_defined(name) ^ invert;
         self.push_cond(dir_span, cond);
     }
 
@@ -430,10 +446,7 @@ fn parse_expanded_include(tokens: &[PpToken], dir_span: Span) -> (HeaderKind, Qu
     match tokens {
         [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::String, data) = tok.kind => {
             if let Some(extra) = rest.first() {
-                emit_warn!(
-                    extra.span,
-                    "extra tokens at the end of `#include` directive"
-                );
+                emit_warn!(extra.span, "extra tokens at end of `#include` directive");
             }
             (HeaderKind::Quoted, data, tok.span)
         }
