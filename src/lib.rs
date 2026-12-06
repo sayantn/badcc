@@ -32,12 +32,14 @@ mod span;
 mod intern;
 mod lexer;
 mod preprocessor;
+mod target;
 mod token;
 
 pub use intern::*;
 pub use lexer::Lexer;
 pub use preprocessor::*;
 pub use span::*;
+pub use target::*;
 pub use token::*;
 
 type FastIndexSet<T> = indexmap::IndexSet<T, hashbrown::DefaultHashBuilder>;
