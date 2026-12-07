@@ -44,7 +44,7 @@ fn parse_expr(
     eval: bool,
     target: TargetOptions,
 ) -> Option<TargetInt> {
-    let size = target.long().size();
+    let size = target.long_long().size();
     let token = tokens.next()?;
     let span = token.span;
 
@@ -164,24 +164,28 @@ fn parse_expr(
 }
 
 fn eval_int_literal(number: &[u8], span: Span, size: Size) -> TargetInt {
-    if number.contains(&b'.') {
-        emit_fatal!(span, "floating point literal in preprocessor expression");
-    }
-
     let (mut number, radix) = if let Some(rest) = number
         .strip_prefix(b"0x")
         .or_else(|| number.strip_prefix(b"0X"))
     {
+        if rest.iter().any(|&b| matches!(b, b'.' | b'p' | b'P')) {
+            emit_fatal!(span, "floating point literal in preprocessor expression");
+        }
         (rest, 16)
-    } else if let Some(rest) = number.strip_prefix(b"0")
-        && !rest.is_empty()
-    {
-        (rest, 8)
     } else {
-        (number, 10)
+        if number.iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
+            emit_fatal!(span, "floating point literal in preprocessor expression");
+        }
+        if let Some(rest) = number.strip_prefix(b"0")
+            && !rest.is_empty()
+        {
+            (rest, 8)
+        } else {
+            (number, 10)
+        }
     };
 
-    let mut val = 0u64;
+    let mut val = 0u128;
     let mut overflowed = false;
     let mut seen_digit = radix == 8;
     while let Some((&byte, rest)) = number.split_first() {
@@ -198,7 +202,7 @@ fn eval_int_literal(number: &[u8], span: Span, size: Size) -> TargetInt {
         number = rest;
         seen_digit = true;
         let (mul_res, mul_ov) = val.overflowing_mul(radix);
-        let (add_res, add_ov) = mul_res.overflowing_add(u64::from(digit));
+        let (add_res, add_ov) = mul_res.overflowing_add(u128::from(digit));
         val = add_res;
         overflowed |= mul_ov | add_ov;
     }
@@ -221,21 +225,31 @@ fn eval_int_literal(number: &[u8], span: Span, size: Size) -> TargetInt {
 
     if overflowed || val > size.unsigned_max() {
         emit_warn!(span, "integer constant is too large for its type");
+    } else if radix == 10 && signed && val > size.signed_max().cast_unsigned() {
+        emit_warn!(span, "integer constant is so large that it is unsigned");
     }
 
     let signed = signed && !overflowed && val <= size.signed_max().cast_unsigned();
-    TargetInt::from_u64_trunc(val, size, signed)
+    TargetInt::from_u128_trunc(val, size, signed)
 }
 
 fn check_suffix(suffix: &[u8]) -> Option<bool> {
+    let mut i = 0;
+
     let mut has_u = false;
     let mut has_l = false;
-    for &b in suffix {
+    while let Some(&b) = suffix.get(i) {
         match b {
             b'u' | b'U' if !has_u => has_u = true,
-            b'l' | b'L' if !has_l => has_l = true,
+            b'l' | b'L' if !has_l => {
+                has_l = true;
+                if suffix.get(i + 1) == Some(&b) {
+                    i += 1;
+                }
+            }
             _ => return None,
         }
+        i += 1;
     }
     Some(!has_u)
 }
@@ -273,10 +287,10 @@ fn eval_char_literal(
             emit_warn!(span, "multi-character wide character constant");
         }
 
-        TargetInt::from_u64_trunc(u64::from(last), size, signed)
+        TargetInt::from_u128_trunc(u128::from(last), size, signed)
     } else {
         let max = u32::from(u8::MAX);
-        let mut acc = 0u64;
+        let mut acc = 0u128;
         let mut count = 0usize;
 
         while let Some(&byte) = contents.split_off_first() {
@@ -285,12 +299,12 @@ fn eval_char_literal(
             } else {
                 u32::from(byte)
             };
-            acc = (acc << 8) | u64::from(byte);
+            acc = (acc << 8) | u128::from(byte);
             count += 1;
         }
 
         if count == 1 {
-            TargetInt::from_u64_trunc(acc, TypeLayout::CHAR.size(), target.char_signed())
+            TargetInt::from_u128_trunc(acc, TypeLayout::CHAR.size(), target.char_signed())
                 .cast(size, signed)
         } else {
             if count > usize::from(size.bytes()) {
@@ -302,13 +316,13 @@ fn eval_char_literal(
             } else {
                 emit_warn!(span, "multi-character character constant");
             }
-            TargetInt::from_u64_trunc(acc, size, signed)
+            TargetInt::from_u128_trunc(acc, size, signed)
         }
     }
 }
 
 fn escape_sequence(bytes: &mut &[u8], max: u32, span: Span) -> u32 {
-    debug_assert!((u64::from(max) + 1).is_power_of_two());
+    debug_assert!((u128::from(max) + 1).is_power_of_two());
 
     let Some((&esc, rest)) = bytes.split_first() else {
         unreachable!("lexer guarantees a byte following `\\` in quoted literals")

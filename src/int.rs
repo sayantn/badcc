@@ -4,7 +4,7 @@ use crate::Size;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TargetInt {
-    raw: u64,
+    raw: u128,
     size: Size,
     signed: bool,
 }
@@ -20,13 +20,13 @@ impl TargetInt {
 
     pub const fn from_bool(val: bool, size: Size, signed: bool) -> Self {
         Self {
-            raw: val as u64,
+            raw: val as u128,
             size,
             signed,
         }
     }
 
-    pub const fn from_u64_trunc(val: u64, size: Size, signed: bool) -> Self {
+    pub const fn from_u128_trunc(val: u128, size: Size, signed: bool) -> Self {
         Self {
             raw: val & size.mask(),
             size,
@@ -34,7 +34,7 @@ impl TargetInt {
         }
     }
 
-    pub const fn from_i64_trunc(val: i64, size: Size, signed: bool) -> Self {
+    pub const fn from_i128_trunc(val: i128, size: Size, signed: bool) -> Self {
         Self {
             raw: val.cast_unsigned() & size.mask(),
             size,
@@ -42,7 +42,7 @@ impl TargetInt {
         }
     }
 
-    pub const fn try_from_u64(val: u64, size: Size, signed: bool) -> Option<Self> {
+    pub const fn try_from_u128(val: u128, size: Size, signed: bool) -> Option<Self> {
         let max = if signed {
             size.signed_max().cast_unsigned()
         } else {
@@ -59,7 +59,7 @@ impl TargetInt {
         }
     }
 
-    pub const fn try_from_i64(val: i64, size: Size, signed: bool) -> Option<Self> {
+    pub const fn try_from_i128(val: i128, size: Size, signed: bool) -> Option<Self> {
         if signed {
             if val >= size.signed_min() && val <= size.signed_max() {
                 Some(Self {
@@ -89,11 +89,11 @@ impl TargetInt {
         self.signed
     }
 
-    pub const fn raw(self) -> u64 {
+    pub const fn raw(self) -> u128 {
         self.raw
     }
 
-    pub const fn sign_extended(self) -> i64 {
+    pub const fn sign_extended(self) -> i128 {
         let shift = self.size.shift();
         (self.raw << shift).cast_signed() >> shift
     }
@@ -113,7 +113,7 @@ impl TargetInt {
         } else {
             self.raw
         };
-        Self::from_u64_trunc(extended, size, signed)
+        Self::from_u128_trunc(extended, size, signed)
     }
 
     pub const fn overflowing_neg(self) -> (Self, bool) {
@@ -219,7 +219,7 @@ impl TargetInt {
     }
 
     pub const fn overflowing_shl(self, rhs: Self) -> (Self, bool) {
-        let bits = self.size.bits() as u64;
+        let bits = self.size.bits() as u128;
         let ov = rhs.raw >= bits;
         let amt = rhs.raw & (bits - 1);
         let raw = (self.raw << amt) & self.size.mask();
@@ -227,7 +227,7 @@ impl TargetInt {
     }
 
     pub const fn overflowing_shr(self, rhs: Self) -> (Self, bool) {
-        let bits = self.size.bits() as u64;
+        let bits = self.size.bits() as u128;
         let ov = rhs.raw >= bits;
         let amt = rhs.raw & (bits - 1);
         let raw = if self.signed {

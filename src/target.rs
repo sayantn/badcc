@@ -1,4 +1,4 @@
-//! C89 target ABI configuration (`CHAR_BIT == 8`).
+//! C target ABI configuration (`CHAR_BIT == 8`).
 //!
 //! `float` is IEEE 754 `f32` and `double` is IEEE 754 `f64` on all targets.
 
@@ -11,13 +11,14 @@ pub enum Endian {
     Big,
 }
 
-/// C89 integer conversion rank.
+/// C integer conversion rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IntRank {
     Char,
     Short,
     Int,
     Long,
+    LongLong,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,9 +28,10 @@ enum Pow2 {
     B2 = 2,
     B4 = 4,
     B8 = 8,
+    B16 = 16,
 }
 
-/// Statically power-of-two byte size or alignment (`1..=8` bytes, `8..=64` bits).
+/// Statically power-of-two byte size or alignment (`1..=16` bytes, `8..=128` bits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct Size(Pow2);
@@ -39,10 +41,11 @@ impl Size {
     pub const B2: Self = Self(Pow2::B2);
     pub const B4: Self = Self(Pow2::B4);
     pub const B8: Self = Self(Pow2::B8);
+    pub const B16: Self = Self(Pow2::B16);
 
     pub const fn try_from_bytes(bytes: u8) -> Option<Self> {
-        if bytes.is_power_of_two() && bytes <= Self::B8.bytes() {
-            // SAFETY: `bytes` is a power of two in `1..=8`, matching a valid `Pow2`
+        if bytes.is_power_of_two() && bytes <= Self::B16.bytes() {
+            // SAFETY: `bytes` is a power of two in `1..=16`, matching a valid `Pow2`
             // discriminant, and `Size` is `#[repr(transparent)]` over `#[repr(u8)]` `Pow2`.
             Some(unsafe { mem::transmute::<u8, Self>(bytes) })
         } else {
@@ -51,15 +54,15 @@ impl Size {
     }
 
     /// # Panics
-    /// Panics if `bytes` is not a power of two in `1..=8`.
+    /// Panics if `bytes` is not a power of two in `1..=16`.
     pub const fn from_bytes(bytes: u8) -> Self {
-        Self::try_from_bytes(bytes).expect("size must be a power of two in 1..=8 bytes")
+        Self::try_from_bytes(bytes).expect("size must be a power of two in 1..=16 bytes")
     }
 
     pub const fn try_from_bits(bits: u8) -> Option<Self> {
-        if bits.is_power_of_two() && bits >= 8 && bits <= Self::B8.bits() {
-            // SAFETY: Every `u8` power of two in 8..=64 is in `{8, 16, 32, 64}`, so
-            // `bits >> 3` is in `{1, 2, 4, 8}`, matching a valid `Pow2` discriminant.
+        if bits.is_power_of_two() && bits >= 8 {
+            // SAFETY: Every `u8` power of two >= 8 is in `{8, 16, 32, 64, 128}`, so
+            // `bits >> 3` is in `{1, 2, 4, 8, 16}`, matching a valid `Pow2` discriminant.
             Some(unsafe { mem::transmute::<u8, Self>(bits >> 3) })
         } else {
             None
@@ -67,9 +70,9 @@ impl Size {
     }
 
     /// # Panics
-    /// Panics if `bits` is not a power of two in `8..=64`.
+    /// Panics if `bits` is not a power of two in `8..=128`.
     pub const fn from_bits(bits: u8) -> Self {
-        Self::try_from_bits(bits).expect("size must be a power of two in 8..=64 bits")
+        Self::try_from_bits(bits).expect("size must be a power of two in 8..=128 bits")
     }
 
     pub const fn bytes(self) -> u8 {
@@ -86,27 +89,27 @@ impl Size {
     }
 
     pub const fn shift(self) -> u8 {
-        64 - self.bits()
+        128 - self.bits()
     }
 
-    pub const fn mask(self) -> u64 {
-        u64::MAX >> self.shift()
+    pub const fn mask(self) -> u128 {
+        u128::MAX >> self.shift()
     }
 
-    pub const fn sign_bit(self) -> u64 {
-        1u64 << (self.bits() - 1)
+    pub const fn sign_bit(self) -> u128 {
+        1 << (self.bits() - 1)
     }
 
-    pub const fn unsigned_max(self) -> u64 {
+    pub const fn unsigned_max(self) -> u128 {
         self.mask()
     }
 
-    pub const fn signed_min(self) -> i64 {
-        i64::MIN >> self.shift()
+    pub const fn signed_min(self) -> i128 {
+        i128::MIN >> self.shift()
     }
 
-    pub const fn signed_max(self) -> i64 {
-        i64::MAX >> self.shift()
+    pub const fn signed_max(self) -> i128 {
+        i128::MAX >> self.shift()
     }
 }
 
@@ -149,6 +152,7 @@ pub enum TargetError {
     InvalidShort,
     InvalidInt,
     InvalidLong,
+    InvalidLongLong,
     InvalidPointer,
     InvalidFloatAlign,
     InvalidDoubleAlign,
@@ -160,10 +164,11 @@ pub enum TargetError {
 impl TargetError {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::InvalidShort => "`short` must be in 2..=8 bytes",
-            Self::InvalidInt => "`int` must be in short..=8 bytes",
-            Self::InvalidLong => "`long` must be in max(4, int)..=8 bytes",
-            Self::InvalidPointer => "pointer must be in 2..=8 bytes",
+            Self::InvalidShort => "`short` must be in 2..=16 bytes",
+            Self::InvalidInt => "`int` must be in short..=16 bytes",
+            Self::InvalidLong => "`long` must be in max(4, int)..=16 bytes",
+            Self::InvalidLongLong => "`long long` must be in max(8, long)..=16 bytes",
+            Self::InvalidPointer => "pointer must be in 2..=16 bytes",
             Self::InvalidFloatAlign => "`float` alignment must be at most 4 bytes",
             Self::InvalidDoubleAlign => "`double` alignment must be at most 8 bytes",
             Self::InvalidWchar => "`wchar_t` must be at most 4 bytes",
@@ -191,6 +196,7 @@ pub struct TargetOptionsBuilder {
     pub short: TypeLayout,
     pub int: TypeLayout,
     pub long: TypeLayout,
+    pub long_long: TypeLayout,
     pub pointer: TypeLayout,
 
     pub float_align: Size,
@@ -209,6 +215,7 @@ impl TargetOptionsBuilder {
             IntRank::Short => self.short,
             IntRank::Int => self.int,
             IntRank::Long => self.long,
+            IntRank::LongLong => self.long_long,
         }
     }
 
@@ -217,10 +224,10 @@ impl TargetOptionsBuilder {
     /// # Errors
     /// Returns a [`TargetError`] if any size, alignment, ordering, or typedef invariant fails.
     pub const fn try_build(self) -> Result<TargetOptions, TargetError> {
-        if !in_range(self.short.size(), Size::B2, Size::B8) {
+        if !in_range(self.short.size(), Size::B2, Size::B16) {
             return Err(TargetError::InvalidShort);
         }
-        if !in_range(self.int.size(), self.short.size(), Size::B8) {
+        if !in_range(self.int.size(), self.short.size(), Size::B16) {
             return Err(TargetError::InvalidInt);
         }
         let min_long = if self.int.size().bytes() > Size::B4.bytes() {
@@ -228,10 +235,18 @@ impl TargetOptionsBuilder {
         } else {
             Size::B4
         };
-        if !in_range(self.long.size(), min_long, Size::B8) {
+        if !in_range(self.long.size(), min_long, Size::B16) {
             return Err(TargetError::InvalidLong);
         }
-        if !in_range(self.pointer.size(), Size::B2, Size::B8) {
+        let min_long_long = if self.long.size().bytes() > Size::B8.bytes() {
+            self.long.size()
+        } else {
+            Size::B8
+        };
+        if !in_range(self.long_long.size(), min_long_long, Size::B16) {
+            return Err(TargetError::InvalidLongLong);
+        }
+        if !in_range(self.pointer.size(), Size::B2, Size::B16) {
             return Err(TargetError::InvalidPointer);
         }
         if !Size::B4.is_multiple_of(self.float_align) {
@@ -265,7 +280,7 @@ impl TargetOptionsBuilder {
     }
 }
 
-/// Validated, immutable C89 target ABI configuration.
+/// Validated, immutable C target ABI configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetOptions(TargetOptionsBuilder);
 
@@ -277,6 +292,7 @@ impl TargetOptions {
         short: TypeLayout::natural(Size::B2),
         int: TypeLayout::natural(Size::B4),
         long: TypeLayout::natural(Size::B8),
+        long_long: TypeLayout::natural(Size::B8),
         pointer: TypeLayout::natural(Size::B8),
         float_align: Size::B4,
         double_align: Size::B8,
@@ -298,6 +314,7 @@ impl TargetOptions {
     /// x86-32 System V ILP32 (Linux).
     pub const X86_LINUX: Self = TargetOptionsBuilder {
         long: TypeLayout::natural(Size::B4),
+        long_long: TypeLayout::new(Size::B8, Size::B4),
         pointer: TypeLayout::natural(Size::B4),
         double_align: Size::B4,
         wchar_rank: IntRank::Long,
@@ -329,6 +346,10 @@ impl TargetOptions {
 
     pub const fn long(self) -> TypeLayout {
         self.0.long
+    }
+
+    pub const fn long_long(self) -> TypeLayout {
+        self.0.long_long
     }
 
     pub const fn pointer(self) -> TypeLayout {
