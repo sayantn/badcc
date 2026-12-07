@@ -175,8 +175,7 @@ fn write_header(
 }
 
 fn write_filename(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    let mut unescaped = Cow::Borrowed(bytes);
-    if bytes.contains(&b'\\') {
+    let unescaped = if bytes.contains(&b'\\') {
         let mut buf = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
@@ -190,8 +189,10 @@ fn write_filename(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
                 i += 1;
             }
         }
-        unescaped = Cow::Owned(buf);
-    }
+        Cow::Owned(buf)
+    } else {
+        Cow::Borrowed(bytes)
+    };
 
     for ch in String::from_utf8_lossy(&unescaped).chars() {
         if ch.is_control() {

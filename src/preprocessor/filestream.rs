@@ -26,9 +26,7 @@ impl FileStream {
     }
 
     pub(super) fn current(&self) -> &Lexer {
-        self.includes
-            .last()
-            .map_or(&self.root, |(lexer, _)| lexer)
+        self.includes.last().map_or(&self.root, |(lexer, _)| lexer)
     }
 
     pub(super) fn current_mut(&mut self) -> &mut Lexer {
