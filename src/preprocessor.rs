@@ -116,6 +116,7 @@ impl Preprocessor {
             Ident::ENDIF => self.handle_endif(dir_span),
             Ident::INCLUDE => self.handle_include(dir_span),
             Ident::ERROR => self.handle_error(dir_span),
+            Ident::WARNING => self.handle_warning(dir_span),
             Ident::LINE => self.handle_line(dir_span),
             Ident::PRAGMA => self.handle_pragma(dir_span),
             _ => emit_fatal!(dir_span, "invalid preprocessing directive `#{dir}`"),
@@ -376,6 +377,23 @@ impl Preprocessor {
     }
 
     fn handle_error(&mut self, dir_span: Span) {
+        let msg = self.collect_line_msg();
+        if msg.is_empty() {
+            emit_fatal!(dir_span, "#error");
+        }
+        emit_fatal!(dir_span, "#error {msg}");
+    }
+
+    fn handle_warning(&mut self, dir_span: Span) {
+        let msg = self.collect_line_msg();
+        if msg.is_empty() {
+            emit_warn!(dir_span, "#warning");
+        } else {
+            emit_warn!(dir_span, "#warning {msg}");
+        }
+    }
+
+    fn collect_line_msg(&mut self) -> String {
         let mut msg = String::new();
         let mut first = true;
         for tok in self.source.inner_mut().in_line() {
@@ -385,10 +403,7 @@ impl Preprocessor {
             first = false;
             write!(msg, "{tok}").unwrap();
         }
-        if msg.is_empty() {
-            emit_fatal!(dir_span, "#error");
-        }
-        emit_fatal!(dir_span, "#error {msg}");
+        msg
     }
 
     fn handle_line(&mut self, dir_span: Span) {

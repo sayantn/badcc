@@ -199,6 +199,7 @@ preintern! {
         DEFINE   => "define",
         UNDEF    => "undef",
         LINE     => "line",
+        WARNING  => "warning",
         ERROR    => "error",
         PRAGMA   => "pragma",
 
