@@ -307,7 +307,7 @@ impl Lexer {
     pub fn next_header_name(&mut self) -> Option<(HeaderKind, &'static [u8], Span)> {
         self.skip_horizontal_whitespace()?;
 
-        let &first = &self.bytes.get(self.offset)?;
+        let &first = self.bytes.get(self.offset)?;
         let (kind, term) = match first {
             b'"' => (HeaderKind::Quoted, b'"'),
             b'<' => (HeaderKind::Angled, b'>'),
@@ -562,7 +562,7 @@ impl Lexer {
                 }
                 b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
                     self.offset += 1;
-                    ws |= Whitespace::Space;
+                    ws = Whitespace::Space;
                 }
                 b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
                     self.mark_start();

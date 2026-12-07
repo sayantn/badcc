@@ -8,6 +8,8 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use hashbrown::hash_map::Entry;
+
 use crate::{
     HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedKind, Span, TargetOptions,
     Whitespace,
@@ -15,8 +17,6 @@ use crate::{
 use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
 use macros::{Macro, MacroExpansionCtx};
-
-use hashbrown::hash_map::Entry;
 
 #[derive(Debug, Clone, Copy)]
 struct CondFrame {
@@ -133,7 +133,7 @@ impl Preprocessor {
             emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
         }
         if macros::is_builtin(name) {
-            emit_fatal!(name_tok.span, "redefining builtin macro");
+            emit_fatal!(name_tok.span, "redefining builtin macro `{name}`");
         }
 
         let macro_ = Macro::parse(&mut self.source.inner_mut().in_line(), name_tok.span);
@@ -163,7 +163,7 @@ impl Preprocessor {
             emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
         }
         if macros::is_builtin(name) {
-            emit_fatal!(name_tok.span, "undefining builtin macro")
+            emit_fatal!(name_tok.span, "undefining builtin macro `{name}`")
         }
 
         self.ctx.macros.remove(&name);
@@ -357,7 +357,7 @@ impl Preprocessor {
                 .unwrap_or_else(|| emit_fatal!(include_site, "`{path_str}`: file not found"));
         }
 
-        // For `#include "..."`, check the physical directory of the current file first
+        // For `#include "..."`, check the parent directory of the current file first
         if kind == HeaderKind::Quoted {
             let parent = self.source.inner().current().path().parent().unwrap();
 
@@ -367,7 +367,7 @@ impl Preprocessor {
         }
 
         for dir in &self.include_dirs {
-            if let Some(lexer) = try_open_header(&join_dir(&dir, rel), include_site) {
+            if let Some(lexer) = try_open_header(&join_dir(dir, rel), include_site) {
                 return lexer;
             }
         }

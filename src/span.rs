@@ -2,7 +2,7 @@ mod diag;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt::{self, Debug, Formatter};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write as _};
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::{fs, iter, ptr};
 
+use hashbrown::HashMap;
+
 use crate::{Ident, QuotedData, lexer};
 use diag::Level;
-
-use hashbrown::HashMap;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Edit {
@@ -119,7 +119,7 @@ impl PartialEq for SourceFile {
 impl Eq for SourceFile {}
 
 impl Hash for SourceFile {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         ptr::hash(self.0, state);
     }
 }

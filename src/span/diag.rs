@@ -98,13 +98,12 @@ pub(super) fn write_diag(
 
     // Token-synthesis operand notes, skipping operands already visible in the snippets above.
     let already_shown = |op: Span| {
-        same_line(span, op)
-            || span_covers(span, op)
+        lines_cover(span, op)
             || macro_frames
                 .iter()
                 .enumerate()
                 .filter(|&(idx, _)| n <= 3 || idx == 0 || idx == n - 1)
-                .any(|(_, &(_, site))| same_line(site, op) || span_covers(site, op))
+                .any(|(_, &(_, site))| lines_cover(site, op))
     };
 
     if let Some(parent) = span.parent {
@@ -160,8 +159,7 @@ fn write_header(
     level: Level,
 ) -> io::Result<()> {
     let line_starts = span.start.src.line_starts();
-    let last_line = line_starts.len() - 2;
-    let start_idx = (line_starts.partition_point(|&s| s <= span.start.offset) - 1).min(last_line);
+    let (start_idx, _) = physical_line_range(span);
     let column = span.start.offset - line_starts[start_idx];
 
     let style = level.style();
@@ -218,13 +216,7 @@ fn write_single(
     let span_start = span.start.offset;
     let span_end = span_start + span.len;
 
-    let last_line = line_starts.len() - 2;
-    let start_idx = (line_starts.partition_point(|&s| s <= span_start) - 1).min(last_line);
-    let end_idx = if span.len == 0 {
-        start_idx
-    } else {
-        (line_starts.partition_point(|&s| s < span_end) - 1).min(last_line)
-    };
+    let (start_idx, end_idx) = physical_line_range(span);
 
     let width = (span.start.line + (end_idx - start_idx))
         .checked_ilog10()
@@ -290,14 +282,26 @@ fn collect_paste_operands(span: Span, frame: Expansion, out: &mut Vec<Span>) {
     }
 }
 
-fn same_line(a: Span, b: Span) -> bool {
-    a.start.src == b.start.src && a.start.line == b.start.line
+fn physical_line_range(span: Span) -> (usize, usize) {
+    let line_starts = span.start.src.line_starts();
+    let last_line = line_starts.len() - 2;
+    let start = (line_starts.partition_point(|&s| s <= span.start.offset) - 1).min(last_line);
+    let end = if span.len == 0 {
+        start
+    } else {
+        let span_end = span.start.offset + span.len;
+        (line_starts.partition_point(|&s| s < span_end) - 1).min(last_line)
+    };
+    (start, end)
 }
 
-fn span_covers(outer: Span, inner: Span) -> bool {
-    outer.start.src == inner.start.src
-        && inner.start.offset >= outer.start.offset
-        && inner.start.offset + inner.len <= outer.start.offset + outer.len
+fn lines_cover(outer: Span, inner: Span) -> bool {
+    if outer.start.src != inner.start.src {
+        return false;
+    }
+    let (o_start, o_end) = physical_line_range(outer);
+    let (i_start, i_end) = physical_line_range(inner);
+    i_start >= o_start && i_end <= o_end
 }
 
 struct WindowedLine {

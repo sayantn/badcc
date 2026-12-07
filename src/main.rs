@@ -33,15 +33,18 @@ fn main() -> ExitCode {
         }
     };
 
-    let text = preprocess_to_vec(lexer, &cli.include_dirs);
-    badcc::finish();
+    let bytes = preprocess_to_vec(lexer, &cli.include_dirs);
+    badcc::abort_if_errors();
 
     let write_res = if let Some(path) = &cli.output {
-        fs::write(path, &text)
+        fs::write(path, &bytes)
     } else {
         let mut stdout = io::stdout().lock();
-        stdout.write_all(&text).and_then(|()| stdout.flush())
+        stdout.write_all(&bytes).and_then(|()| stdout.flush())
     };
+
+    badcc::finish();
+
     if let Err(err) = write_res {
         eprintln!("error: failed to write output: {err}");
         return ExitCode::FAILURE;

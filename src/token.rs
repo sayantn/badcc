@@ -1,7 +1,7 @@
 use std::fmt::{self, Debug, Display, Formatter, Write as _};
 use std::hash::Hash;
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use std::mem;
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use crate::{Ident, PpNumber, QuotedData, Span};
 

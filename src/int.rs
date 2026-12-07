@@ -268,10 +268,6 @@ impl TargetInt {
             ..self
         }
     }
-
-    pub fn cmp_val(self, rhs: Self) -> Ordering {
-        self.partial_cmp(&rhs).unwrap()
-    }
 }
 
 impl PartialOrd for TargetInt {

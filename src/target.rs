@@ -2,6 +2,7 @@
 //!
 //! `float` is IEEE 754 `f32` and `double` is IEEE 754 `f64` on all targets.
 
+use std::error::Error;
 use std::{fmt, mem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +179,7 @@ impl fmt::Display for TargetError {
     }
 }
 
-impl std::error::Error for TargetError {}
+impl Error for TargetError {}
 
 /// Unvalidated target configuration. Construct directly or via `..existing.to_builder()`,
 /// then call [`Self::build`] or [`Self::try_build`] to produce a validated [`TargetOptions`].
