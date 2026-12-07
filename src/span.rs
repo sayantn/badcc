@@ -1,6 +1,6 @@
 mod diag;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt::{self, Debug, Formatter};
 use std::hash::Hash;
 use std::io::{self, Write as _};
@@ -10,10 +10,22 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::{fs, iter, ptr};
 
+use crate::{Ident, QuotedData, lexer};
 use diag::Level;
+
 use hashbrown::HashMap;
 
-use crate::{Ident, QuotedData};
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Edit {
+    /// Logical byte offset immediately after the edit.
+    pub(crate) logical_offset: usize,
+    /// Cumulative `phys_offset - logical_offset` for logical offsets `>= logical_offset`.
+    pub(crate) phys_delta: usize,
+    /// Cumulative spliced newlines for logical offsets `>= logical_offset`.
+    pub(crate) line_delta: usize,
+    /// True if the logical byte at `logical_offset - 1` came from a 3-byte trigraph.
+    pub(crate) prev_was_trigraph: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Location {
@@ -25,8 +37,11 @@ pub struct Location {
 
 struct SourceFileData {
     path: Box<Path>,
-    bytes: Box<[u8]>,
-    line_starts: Box<[usize]>,
+    raw: Box<[u8]>,
+    /// `None` when `raw` contains no trigraphs or line splices (`logical == raw`).
+    logical: Option<Box<[u8]>>,
+    edits: Box<[Edit]>,
+    line_starts: OnceCell<Box<[usize]>>,
 }
 
 #[derive(Clone, Copy)]
@@ -57,14 +72,14 @@ impl SourceFile {
             bytes.push(b'\n');
         }
 
-        let line_starts = iter::once(0)
-            .chain(memchr::memchr_iter(b'\n', &bytes).map(|i| i + 1))
-            .collect();
+        let (logical, edits) = lexer::preprocess_phase12(&bytes);
 
         let data = Box::leak(Box::new(SourceFileData {
             path,
-            bytes: bytes.into_boxed_slice(),
-            line_starts,
+            raw: bytes.into_boxed_slice(),
+            logical,
+            edits,
+            line_starts: OnceCell::new(),
         }));
 
         Self(data, PhantomData)
@@ -75,11 +90,23 @@ impl SourceFile {
     }
 
     pub fn bytes(self) -> &'static [u8] {
-        &self.0.bytes
+        &self.0.raw
+    }
+
+    pub(crate) fn logical_bytes(self) -> &'static [u8] {
+        self.0.logical.as_deref().unwrap_or(&self.0.raw)
+    }
+
+    pub(crate) fn edits(self) -> &'static [Edit] {
+        &self.0.edits
     }
 
     pub fn line_starts(self) -> &'static [usize] {
-        &self.0.line_starts
+        self.0.line_starts.get_or_init(|| {
+            iter::once(0)
+                .chain(memchr::memchr_iter(b'\n', &self.0.raw).map(|i| i + 1))
+                .collect()
+        })
     }
 }
 

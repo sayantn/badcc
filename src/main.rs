@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use badcc::{Lexer, Preprocessor, Whitespace, TargetOptions};
+use badcc::{Lexer, Preprocessor, TargetOptions, Whitespace};
 
 #[derive(Debug, Parser)]
 #[command(name = "badcc", about = "A Bad C compiler")]

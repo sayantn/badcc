@@ -2,9 +2,106 @@ use std::io;
 use std::path::Path;
 
 use crate::{
-    HeaderKind, Ident, Location, PpNumber, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind,
+    Edit, HeaderKind, Ident, Location, PpNumber, PpToken, PpTokenKind, QuotedData, QuotedKind,
     SourceFile, Span, Whitespace,
 };
+
+pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>) {
+    let mut logical = Vec::new();
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut copy_from = 0;
+    let mut i = 0;
+    let mut phys_delta = 0;
+    let mut line_delta = 0;
+
+    while let Some(rel) = memchr::memchr2(b'\\', b'?', &raw[i..]) {
+        i += rel;
+        let Some((consumed, replacement, spliced_line)) = match_phase12_edit(raw, i) else {
+            i += 1;
+            continue;
+        };
+
+        if edits.is_empty() {
+            logical.reserve(raw.len());
+        }
+        logical.extend_from_slice(&raw[copy_from..i]);
+        if let Some(rep) = replacement {
+            logical.push(rep);
+        }
+
+        let is_trigraph = replacement.is_some();
+        phys_delta += consumed - usize::from(is_trigraph);
+        line_delta += usize::from(spliced_line);
+
+        let logical_offset = logical.len();
+        if let Some(last) = edits.last_mut()
+            && last.logical_offset == logical_offset
+        {
+            last.phys_delta = phys_delta;
+            last.line_delta = line_delta;
+        } else {
+            edits.push(Edit {
+                logical_offset,
+                phys_delta,
+                line_delta,
+                prev_was_trigraph: is_trigraph,
+            });
+        }
+
+        i += consumed;
+        copy_from = i;
+    }
+
+    if edits.is_empty() {
+        return (None, Box::default());
+    }
+
+    logical.extend_from_slice(&raw[copy_from..]);
+    (Some(logical.into_boxed_slice()), edits.into_boxed_slice())
+}
+
+fn match_phase12_edit(raw: &[u8], i: usize) -> Option<(usize, Option<u8>, bool)> {
+    match raw[i] {
+        b'\\' => match_newline(raw, i + 1).map(|nl| (1 + nl, None, true)),
+        b'?' => {
+            if raw.get(i + 1) != Some(&b'?') {
+                return None;
+            }
+            let rep = trigraph(*raw.get(i + 2)?)?;
+            if rep == b'\\'
+                && let Some(nl) = match_newline(raw, i + 3)
+            {
+                Some((3 + nl, None, true))
+            } else {
+                Some((3, Some(rep), false))
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn match_newline(raw: &[u8], i: usize) -> Option<usize> {
+    match raw.get(i) {
+        Some(&b'\n') => Some(1),
+        Some(&b'\r') if raw.get(i + 1) == Some(&b'\n') => Some(2),
+        _ => None,
+    }
+}
+
+fn trigraph(byte: u8) -> Option<u8> {
+    Some(match byte {
+        b'<' => b'{',
+        b'>' => b'}',
+        b'(' => b'[',
+        b')' => b']',
+        b'=' => b'#',
+        b'/' => b'\\',
+        b'\'' => b'^',
+        b'!' => b'|',
+        b'-' => b'~',
+        _ => return None,
+    })
+}
 
 #[derive(Debug)]
 pub struct Lexer {
@@ -13,14 +110,17 @@ pub struct Lexer {
     source: SourceFile,
     offset: usize,
     start_offset: usize,
+    start_phys: usize,
 
     file: QuotedData,
     line: usize,
     start_line: usize,
 
-    at_bol: bool,
+    phys_delta: usize,
+    edit_idx: usize,
+    next_edit_offset: usize,
 
-    scratch: Vec<u8>,
+    at_bol: bool,
 }
 
 impl Lexer {
@@ -32,20 +132,24 @@ impl Lexer {
     }
 
     pub fn new(source: SourceFile, file: QuotedData) -> Self {
-        Self {
-            bytes: source.bytes(),
+        let next_edit_offset = source
+            .edits()
+            .first()
+            .map_or(usize::MAX, |e| e.logical_offset);
 
+        Self {
+            bytes: source.logical_bytes(),
             source,
             offset: 0,
             start_offset: 0,
-
+            start_phys: 0,
             file,
             line: 1,
             start_line: 1,
-
+            phys_delta: 0,
+            edit_idx: 0,
+            next_edit_offset,
             at_bol: true,
-
-            scratch: Vec::new(),
         }
     }
 
@@ -69,93 +173,118 @@ impl Lexer {
         self.file = file;
     }
 
+    #[inline]
+    fn sync_edits(&mut self) {
+        if self.offset >= self.next_edit_offset {
+            self.sync_edits_slow();
+        }
+    }
+
+    #[cold]
+    fn sync_edits_slow(&mut self) {
+        let offset = self.offset;
+        self.advance_edits_while(|e| e.logical_offset <= offset);
+    }
+
+    fn advance_edits_while(&mut self, pred: impl Fn(Edit) -> bool) {
+        let edits = self.source.edits();
+        let prev_lines = self
+            .edit_idx
+            .checked_sub(1)
+            .map_or(0, |i| edits[i].line_delta);
+
+        while let Some(&edit) = edits.get(self.edit_idx)
+            && pred(edit)
+        {
+            self.phys_delta = edit.phys_delta;
+            self.edit_idx += 1;
+        }
+
+        let curr_lines = self
+            .edit_idx
+            .checked_sub(1)
+            .map_or(0, |i| edits[i].line_delta);
+        self.line += curr_lines - prev_lines;
+        self.next_edit_offset = edits
+            .get(self.edit_idx)
+            .map_or(usize::MAX, |e| e.logical_offset);
+    }
+
+    #[inline]
+    fn mark_start(&mut self) {
+        self.sync_edits();
+        self.start_offset = self.offset;
+        self.start_phys = self.offset + self.phys_delta;
+        self.start_line = self.line;
+    }
+
     fn token_location(&self) -> Location {
         Location {
             src: self.source,
-            offset: self.start_offset,
+            offset: self.start_phys,
             file: self.file,
             line: self.start_line,
         }
     }
 
-    fn token_span(&self) -> Span {
-        Span::new(self.token_location(), self.offset - self.start_offset)
-    }
-
-    /// Returns `(logical_byte, start_offset, end_offset, skipped_lines)`
     #[inline]
-    fn read_at(&self, offset: usize) -> Option<(u8, usize, usize, usize)> {
-        let &b = self.bytes.get(offset)?;
-        if b != b'\\' && b != b'?' {
-            return Some((b, offset, offset + 1, 0));
+    fn finish_span(&mut self) -> Span {
+        if self.offset < self.next_edit_offset {
+            Span::new(self.token_location(), self.offset - self.start_offset)
+        } else {
+            self.finish_span_slow()
         }
-        self.read_at_slow(offset)
     }
 
     #[cold]
-    fn read_at_slow(&self, mut offset: usize) -> Option<(u8, usize, usize, usize)> {
-        let mut lines = 0;
-        loop {
-            let &b = self.bytes.get(offset)?;
-            // Physical line splice: '\\' + '\n' (or '\r\n')
-            if b == b'\\' {
-                if self.bytes.get(offset + 1) == Some(&b'\n') {
-                    offset += 2;
-                    lines += 1;
-                    continue;
-                }
-                if self.bytes.get(offset + 1..offset + 3) == Some(b"\r\n") {
-                    offset += 3;
-                    lines += 1;
-                    continue;
-                }
-                return Some((b'\\', offset, offset + 1, lines));
-            }
+    fn finish_span_slow(&mut self) -> Span {
+        let offset = self.offset;
 
-            // Trigraphs
-            if b == b'?'
-                && self.bytes.get(offset + 1) == Some(&b'?')
-                && let Some(&third) = self.bytes.get(offset + 2)
-                && let Some(rep) = trigraph(third)
+        // Advance only through edits strictly inside the token so a splice immediately
+        // after the token is not swallowed into its span.
+        self.advance_edits_while(|e| e.logical_offset < offset);
+
+        let phys_end = if offset == self.start_offset {
+            self.start_phys
+        } else {
+            let edits = self.source.edits();
+            let last_phys_len = if edits
+                .get(self.edit_idx)
+                .is_some_and(|e| e.logical_offset == offset && e.prev_was_trigraph)
             {
-                // Trigraph '??/' followed by a newline is a line splice
-                if rep == b'\\' {
-                    if self.bytes.get(offset + 3) == Some(&b'\n') {
-                        offset += 4;
-                        lines += 1;
-                        continue;
-                    }
-                    if self.bytes.get(offset + 3..offset + 5) == Some(b"\r\n") {
-                        offset += 5;
-                        lines += 1;
-                        continue;
-                    }
-                }
-                return Some((rep, offset, offset + 3, lines));
-            }
+                3
+            } else {
+                1
+            };
+            (offset - 1) + self.phys_delta + last_phys_len
+        };
 
-            return Some((b, offset, offset + 1, lines));
+        let span = Span::new(self.token_location(), phys_end - self.start_phys);
+        self.sync_edits();
+        span
+    }
+
+    #[inline]
+    fn eat(&mut self, expected: u8) -> bool {
+        if self.bytes.get(self.offset) == Some(&expected) {
+            self.offset += 1;
+            true
+        } else {
+            false
         }
     }
 
     #[inline]
-    fn advance(&mut self, end: usize, skipped_lines: usize) {
-        self.offset = end;
-        self.line += skipped_lines;
-    }
-
-    /// Consumes the next logical byte if it equals `expected` (must not be `b'\n'`).
-    #[inline]
-    fn eat(&mut self, expected: u8) -> bool {
-        self.eat_map(false, |b| (b == expected).then_some(true))
+    fn eat_or<T>(&mut self, expected: u8, matched: T, default: T) -> T {
+        if self.eat(expected) { matched } else { default }
     }
 
     #[inline]
     fn eat_map<T>(&mut self, default: T, f: impl FnOnce(u8) -> Option<T>) -> T {
-        if let Some((b, _, end, skipped)) = self.read_at(self.offset)
+        if let Some(&b) = self.bytes.get(self.offset)
             && let Some(val) = f(b)
         {
-            self.advance(end, skipped);
+            self.offset += 1;
             val
         } else {
             default
@@ -175,39 +304,37 @@ impl Lexer {
     pub fn next_header_name(&mut self) -> Option<(HeaderKind, QuotedData, Span)> {
         self.skip_horizontal_whitespace()?;
 
-        let (first, start, end, skipped) = self.read_at(self.offset)?;
-        let (kind, terminator) = match first {
+        let &first = &self.bytes.get(self.offset)?;
+        let (kind, term) = match first {
             b'"' => (HeaderKind::Quoted, b'"'),
             b'<' => (HeaderKind::Angled, b'>'),
             _ => return None,
         };
 
-        self.offset = end;
-        self.start_offset = start;
-
-        self.line += skipped;
-        self.start_line = self.line;
-
+        self.mark_start();
         self.at_bol = false;
 
-        self.scratch.clear();
-        while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
-            if next == b'\n' {
-                break;
+        let content_start = self.offset + 1;
+        match memchr::memchr2(term, b'\n', &self.bytes[content_start..]) {
+            Some(rel) if self.bytes[content_start + rel] == term => {
+                let end = content_start + rel;
+                self.offset = end + 1;
+                let span = self.finish_span();
+                Some((
+                    kind,
+                    QuotedData::intern_static(&self.bytes[content_start..end]),
+                    span,
+                ))
             }
-            self.advance(end, skipped);
-
-            if next == terminator {
-                return Some((kind, QuotedData::intern(&self.scratch), self.token_span()));
+            rel => {
+                self.offset = rel.map_or(self.bytes.len(), |rel| content_start + rel);
+                emit_fatal!(
+                    self.finish_span(),
+                    "missing terminating `{}` character",
+                    char::from(term)
+                );
             }
-            self.scratch.push(next);
         }
-
-        emit_fatal!(
-            self.token_span(),
-            "missing terminating `{}` character",
-            char::from(terminator)
-        );
     }
 
     /// Skips tokens in an inactive `#if` branch until the next `#` at the start of a
@@ -215,24 +342,28 @@ impl Lexer {
     pub fn skip_to_next_directive(&mut self) -> Option<Span> {
         loop {
             if self.at_bol {
-                let (b, start, end, skipped) = self.read_at(self.offset)?;
+                let Some(&b) = self.bytes.get(self.offset) else {
+                    self.sync_edits();
+                    return None;
+                };
                 match b {
-                    b'\n' => self.advance(end, skipped + 1),
-                    b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.advance(end, skipped),
-                    b'/' if let Some((b'*', _, end2, skipped2)) = self.read_at(end) => {
-                        self.start_offset = start;
-                        self.start_line = self.line + skipped;
-                        self.advance(end2, skipped + skipped2);
+                    b'\n' => {
+                        self.offset += 1;
+                        self.line += 1;
+                    }
+                    b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.offset += 1,
+                    b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
+                        self.mark_start();
+                        self.offset += 2;
                         self.block_comment();
                     }
                     b'#' => {
-                        self.start_offset = start;
-                        self.start_line = self.line + skipped;
-                        self.advance(end, skipped);
+                        self.mark_start();
+                        self.offset += 1;
                         self.at_bol = false;
                         // `##` at BOL is not a directive.
                         if !self.eat(b'#') {
-                            return Some(self.token_span());
+                            return Some(self.finish_span());
                         }
                     }
                     _ => self.at_bol = false,
@@ -246,21 +377,21 @@ impl Lexer {
     pub fn skip_line(&mut self) {
         if !self.at_bol {
             self.skip_inactive_line();
+            self.sync_edits();
         }
     }
 
     fn lex(&mut self, whitespace: Whitespace) -> Option<PpToken> {
-        use PpTokenKind::{DoublePound, Misc, Pound};
-        use Punct::*;
+        use crate::Punct::*;
+        use PpTokenKind::*;
 
-        let (first, start, end, skipped) = self.read_at(self.offset)?;
+        let Some(&first) = self.bytes.get(self.offset) else {
+            self.sync_edits();
+            return None;
+        };
 
-        self.offset = end;
-        self.start_offset = start;
-
-        self.line += skipped;
-        self.start_line = self.line;
-
+        self.mark_start();
+        self.offset += 1;
         self.at_bol = false;
 
         let punct = match first {
@@ -276,48 +407,12 @@ impl Lexer {
             b'?' => Question,
             b'~' => Tilde,
 
-            b'!' => {
-                if self.eat(b'=') {
-                    BangEq
-                } else {
-                    Bang
-                }
-            }
-            b'%' => {
-                if self.eat(b'=') {
-                    PercentEq
-                } else {
-                    Percent
-                }
-            }
-            b'*' => {
-                if self.eat(b'=') {
-                    StarEq
-                } else {
-                    Star
-                }
-            }
-            b'/' => {
-                if self.eat(b'=') {
-                    SlashEq
-                } else {
-                    Slash
-                }
-            }
-            b'=' => {
-                if self.eat(b'=') {
-                    EqEq
-                } else {
-                    Eq
-                }
-            }
-            b'^' => {
-                if self.eat(b'=') {
-                    CaretEq
-                } else {
-                    Caret
-                }
-            }
+            b'!' => self.eat_or(b'=', BangEq, Bang),
+            b'%' => self.eat_or(b'=', PercentEq, Percent),
+            b'*' => self.eat_or(b'=', StarEq, Star),
+            b'/' => self.eat_or(b'=', SlashEq, Slash),
+            b'=' => self.eat_or(b'=', EqEq, Eq),
+            b'^' => self.eat_or(b'=', CaretEq, Caret),
 
             b'&' => self.eat_map(Amp, |b| match b {
                 b'&' => Some(AmpAmp),
@@ -356,29 +451,25 @@ impl Lexer {
                 Shr if self.eat(b'=') => ShrEq,
                 p => p,
             },
-            b'.' => match self.read_at(self.offset) {
-                Some((b'.', _, end, s1)) => {
-                    if let Some((b'.', _, end, s2)) = self.read_at(end) {
-                        self.advance(end, s1 + s2);
-                        Ellipsis
-                    } else {
-                        Dot
-                    }
+            b'.' => match self.bytes.get(self.offset) {
+                Some(&b'.') if self.bytes.get(self.offset + 1) == Some(&b'.') => {
+                    self.offset += 2;
+                    Ellipsis
                 }
-                Some((digit @ b'0'..=b'9', _, end, s)) => {
-                    self.advance(end, s);
-                    let kind = self.number(&[b'.', digit]);
+                Some(b'0'..=b'9') => {
+                    self.offset += 1;
+                    let kind = self.number();
                     return Some(self.finish_token(kind, whitespace));
                 }
                 _ => Dot,
             },
 
             b'#' => {
-                let kind = if self.eat(b'#') { DoublePound } else { Pound };
+                let kind = self.eat_or(b'#', DoublePound, Pound);
                 return Some(self.finish_token(kind, whitespace));
             }
             b'0'..=b'9' => {
-                let kind = self.number(&[first]);
+                let kind = self.number();
                 return Some(self.finish_token(kind, whitespace));
             }
             b'\'' => {
@@ -390,13 +481,13 @@ impl Lexer {
                 return Some(self.finish_token(kind, whitespace));
             }
             b'L' => {
-                let kind = match self.read_at(self.offset) {
-                    Some((b'\'', _, end, s)) => {
-                        self.advance(end, s);
+                let kind = match self.bytes.get(self.offset) {
+                    Some(&b'\'') => {
+                        self.offset += 1;
                         self.quoted(QuotedKind::WideChar)
                     }
-                    Some((b'"', _, end, s)) => {
-                        self.advance(end, s);
+                    Some(&b'"') => {
+                        self.offset += 1;
                         self.quoted(QuotedKind::WideString)
                     }
                     _ => self.ident(),
@@ -410,14 +501,14 @@ impl Lexer {
             other => return Some(self.finish_token(Misc(other), whitespace)),
         };
 
-        Some(self.finish_token(PpTokenKind::Punct(punct), whitespace))
+        Some(self.finish_token(Punct(punct), whitespace))
     }
 
-    fn finish_token(&self, kind: PpTokenKind, whitespace: Whitespace) -> PpToken {
+    fn finish_token(&mut self, kind: PpTokenKind, whitespace: Whitespace) -> PpToken {
         PpToken {
             kind,
             whitespace,
-            span: self.token_span(),
+            span: self.finish_span(),
         }
     }
 
@@ -428,22 +519,21 @@ impl Lexer {
             Whitespace::None
         };
 
-        while let Some((b, start, end, skipped)) = self.read_at(self.offset) {
+        while let Some(&b) = self.bytes.get(self.offset) {
             match b {
                 b'\n' => {
-                    self.advance(end, skipped + 1);
+                    self.offset += 1;
+                    self.line += 1;
                     ws = Whitespace::Newline;
                     self.at_bol = true;
                 }
                 b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
-                    self.advance(end, skipped);
+                    self.offset += 1;
                     ws |= Whitespace::Space;
                 }
-                b'/' if let Some((b'*', _, end, skipped2)) = self.read_at(end) => {
-                    self.start_offset = start;
-                    self.start_line = self.line + skipped;
-                    self.advance(end, skipped + skipped2);
-
+                b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
+                    self.mark_start();
+                    self.offset += 2;
                     self.block_comment();
                     ws |= Whitespace::Space;
                 }
@@ -460,22 +550,24 @@ impl Lexer {
         }
 
         let mut ws = Whitespace::None;
-        while let Some((b, start, end, skipped)) = self.read_at(self.offset) {
+        while let Some(&b) = self.bytes.get(self.offset) {
             match b {
                 b'\n' => {
-                    self.advance(end, skipped + 1);
+                    // Sync edits belonging to this line before advancing past `\n` so
+                    // `#line` does not lose a splice at the start of the following line.
+                    self.sync_edits();
+                    self.offset += 1;
+                    self.line += 1;
                     self.at_bol = true;
-                    return None; // end of logical line
+                    return None;
                 }
                 b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
-                    self.advance(end, skipped);
-                    ws = Whitespace::Space;
+                    self.offset += 1;
+                    ws |= Whitespace::Space;
                 }
-                b'/' if let Some((b'*', _, end, skipped2)) = self.read_at(end) => {
-                    self.start_offset = start;
-                    self.start_line = self.line + skipped;
-                    self.advance(end, skipped + skipped2);
-
+                b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
+                    self.mark_start();
+                    self.offset += 2;
                     self.block_comment();
                     ws = Whitespace::Space;
                 }
@@ -483,258 +575,128 @@ impl Lexer {
             }
         }
 
-        None // EOF
+        self.sync_edits();
+        None
     }
 
     fn block_comment(&mut self) {
-        // Trigraphs can never produce `*`, `/`, or `\n`, and every physical `\n`
-        // increments `self.line` even inside a line splice. The only splice that
-        // affects comment termination is `*\<newline>/`, which still starts at `*`.
+        let open_span = self.finish_span();
+
         while let Some(rel) = memchr::memchr2(b'*', b'\n', &self.bytes[self.offset..]) {
             self.offset += rel;
             if self.bytes[self.offset] == b'\n' {
                 self.offset += 1;
                 self.line += 1;
-                continue;
-            }
-
-            self.offset += 1;
-            while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
-                match next {
-                    b'/' => {
-                        self.advance(end, skipped);
-                        return;
-                    }
-                    b'*' => self.advance(end, skipped),
-                    _ => break,
-                }
+            } else if self.bytes.get(self.offset + 1) == Some(&b'/') {
+                self.offset += 2;
+                return;
+            } else {
+                self.offset += 1;
             }
         }
 
-        emit_fatal!(
-            Span::new(self.token_location(), 2),
-            "unterminated block comment"
-        )
+        emit_fatal!(open_span, "unterminated block comment")
     }
 
     fn ident(&mut self) -> PpTokenKind {
         let start = self.start_offset;
         let mut i = self.offset;
-        while let Some(&b) = self.bytes.get(i) {
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                i += 1;
-            } else if b == b'\\' || (b == b'?' && self.bytes.get(i + 1) == Some(&b'?')) {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&self.bytes[start..i]);
-                self.offset = i;
-                return self.ident_slow();
-            } else {
-                break;
-            }
-        }
-
-        self.offset = i;
-        let s = str::from_utf8(&self.bytes[start..i]).unwrap();
-        PpTokenKind::Ident(Ident::intern_static(s))
-    }
-
-    #[cold]
-    fn ident_slow(&mut self) -> PpTokenKind {
-        while let Some((next, _, end, skipped)) = self.read_at(self.offset)
-            && (next.is_ascii_alphanumeric() || next == b'_')
+        while let Some(&b) = self.bytes.get(i)
+            && (b.is_ascii_alphanumeric() || b == b'_')
         {
-            self.advance(end, skipped);
-            self.scratch.push(next);
-        }
-
-        let s = str::from_utf8(&self.scratch).unwrap();
-        PpTokenKind::Ident(Ident::intern(s))
-    }
-
-    fn number(&mut self, prefix: &[u8]) -> PpTokenKind {
-        // If a splice already occurred between `.` and the first digit, use the slow path.
-        if self.offset - self.start_offset != prefix.len() {
-            self.scratch.clear();
-            self.scratch.extend_from_slice(prefix);
-            return self.number_slow();
-        }
-
-        let start = self.start_offset;
-        let mut i = self.offset;
-        while let Some(&b) = self.bytes.get(i) {
-            if b.is_ascii_alphanumeric()
-                || matches!(b, b'_' | b'.')
-                || (matches!(b, b'+' | b'-') && matches!(self.bytes[i - 1], b'e' | b'E'))
-            {
-                i += 1;
-            } else if b == b'\\' || (b == b'?' && self.bytes.get(i + 1) == Some(&b'?')) {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&self.bytes[start..i]);
-                self.offset = i;
-                return self.number_slow();
-            } else {
-                break;
-            }
-        }
-
-        self.offset = i;
-        let s = str::from_utf8(&self.bytes[start..i]).unwrap();
-        PpTokenKind::Number(PpNumber::intern_static(s))
-    }
-
-    #[cold]
-    fn number_slow(&mut self) -> PpTokenKind {
-        while let Some((next, _, end, skipped)) = self.read_at(self.offset)
-            && (next.is_ascii_alphanumeric()
-                || matches!(next, b'_' | b'.')
-                || (matches!(next, b'+' | b'-')
-                    && matches!(self.scratch.last(), Some(b'e' | b'E'))))
-        {
-            self.advance(end, skipped);
-            self.scratch.push(next);
-        }
-
-        let s = str::from_utf8(&self.scratch).unwrap();
-        PpTokenKind::Number(PpNumber::intern(s))
-    }
-
-    fn quoted(&mut self, kind: QuotedKind) -> PpTokenKind {
-        let terminator = kind.terminator();
-        let content_start = self.offset;
-        let mut i = content_start;
-
-        while let Some(&b) = self.bytes.get(i) {
-            if b == terminator {
-                self.offset = i + 1;
-                return PpTokenKind::Quoted(
-                    kind,
-                    QuotedData::intern_static(&self.bytes[content_start..i]),
-                );
-            }
-            if b == b'\n' {
-                self.offset = i;
-                emit_fatal!(self.token_span(), "newline in {} literal", kind.desc());
-            }
-            if b == b'\\' {
-                // Keep ordinary escapes (`\"`, `\n`, `\t`, ...) on the fast path;
-                // fall back only for line splices, `\\` (could precede a splice), or `\?`.
-                if let Some(&next) = self.bytes.get(i + 1)
-                    && !matches!(next, b'\n' | b'\r' | b'\\' | b'?')
-                {
-                    i += 2;
-                    continue;
-                }
-                self.scratch.clear();
-                self.scratch
-                    .extend_from_slice(&self.bytes[content_start..i]);
-                self.offset = i;
-                return self.quoted_slow(kind);
-            }
-            if b == b'?' && self.bytes.get(i + 1) == Some(&b'?') {
-                self.scratch.clear();
-                self.scratch
-                    .extend_from_slice(&self.bytes[content_start..i]);
-                self.offset = i;
-                return self.quoted_slow(kind);
-            }
             i += 1;
         }
 
         self.offset = i;
 
-        emit_fatal!(self.token_span(), "unterminated {} literal", kind.desc())
+        // SAFETY: we ensured that this slice is completely ascii
+        let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..i]) };
+        PpTokenKind::Ident(Ident::intern_static(s))
     }
 
-    #[cold]
-    fn quoted_slow(&mut self, kind: QuotedKind) -> PpTokenKind {
-        let terminator = kind.terminator();
-        let mut escaped = false;
-
-        while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
-            if next == b'\n' {
-                emit_fatal!(self.token_span(), "newline in {} literal", kind.desc());
-            }
-            self.advance(end, skipped);
-
-            if next == terminator && !escaped {
-                return PpTokenKind::Quoted(kind, QuotedData::intern(&self.scratch));
-            }
-            escaped = !escaped && next == b'\\';
-            self.scratch.push(next);
+    fn number(&mut self) -> PpTokenKind {
+        let start = self.start_offset;
+        let mut i = self.offset;
+        while let Some(&b) = self.bytes.get(i)
+            && (b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.')
+                || (matches!(b, b'+' | b'-') && matches!(self.bytes[i - 1], b'e' | b'E')))
+        {
+            i += 1;
         }
 
-        emit_fatal!(self.token_span(), "unterminated {} literal", kind.desc())
+        self.offset = i;
+
+        // SAFETY: we ensured that this slice is completely ascii
+        let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..i]) };
+        PpTokenKind::Number(PpNumber::intern_static(s))
+    }
+
+    fn quoted(&mut self, kind: QuotedKind) -> PpTokenKind {
+        let content = self.scan_quoted(kind);
+        PpTokenKind::Quoted(kind, QuotedData::intern_static(content))
+    }
+
+    fn scan_quoted(&mut self, kind: QuotedKind) -> &'static [u8] {
+        let term = kind.terminator();
+        let content_start = self.offset;
+        let mut i = content_start;
+
+        while let Some(rel) = memchr::memchr3(term, b'\\', b'\n', &self.bytes[i..]) {
+            i += rel;
+            match self.bytes[i] {
+                b if b == term => {
+                    self.offset = i + 1;
+                    return &self.bytes[content_start..i];
+                }
+                b'\\' => match self.bytes.get(i + 1) {
+                    Some(&b'\n') => {
+                        self.offset = i + 1;
+                        emit_fatal!(self.finish_span(), "newline in {} literal", kind.desc());
+                    }
+                    Some(_) => i += 2,
+                    None => break,
+                },
+                b'\n' => {
+                    self.offset = i;
+                    emit_fatal!(self.finish_span(), "newline in {} literal", kind.desc());
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        self.offset = self.bytes.len();
+        emit_fatal!(self.finish_span(), "unterminated {} literal", kind.desc())
     }
 
     fn skip_inactive_line(&mut self) -> Option<()> {
-        loop {
-            while let Some(&b) = self.bytes.get(self.offset) {
-                if matches!(b, b'\n' | b'/' | b'"' | b'\'' | b'\\' | b'?') {
-                    break;
-                }
-                self.offset += 1;
-            }
-
-            let (b, start, end, skipped) = self.read_at(self.offset)?;
+        while let Some(&b) = self.bytes.get(self.offset) {
             match b {
                 b'\n' => {
-                    self.advance(end, skipped + 1);
+                    self.offset += 1;
+                    self.line += 1;
                     self.at_bol = true;
                     return Some(());
                 }
-                b'/' if let Some((b'*', _, end2, skipped2)) = self.read_at(end) => {
-                    self.start_offset = start;
-                    self.start_line = self.line + skipped;
-                    self.advance(end2, skipped + skipped2);
+                b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
+                    self.mark_start();
+                    self.offset += 2;
                     self.block_comment();
                 }
                 b'"' | b'\'' => {
-                    self.start_offset = start;
-                    self.start_line = self.line + skipped;
-                    self.advance(end, skipped);
+                    self.mark_start();
+                    self.offset += 1;
                     let kind = if b == b'"' {
                         QuotedKind::String
                     } else {
                         QuotedKind::Char
                     };
-                    self.skip_quoted(kind);
+                    self.scan_quoted(kind);
                 }
-                _ => self.advance(end, skipped),
+                _ => self.offset += 1,
             }
         }
+        self.sync_edits();
+        None
     }
-
-    fn skip_quoted(&mut self, kind: QuotedKind) {
-        let terminator = kind.terminator();
-        let mut escaped = false;
-
-        while let Some((next, _, end, skipped)) = self.read_at(self.offset) {
-            if next == b'\n' {
-                emit_fatal!(self.token_span(), "newline in {} literal", kind.desc());
-            }
-            self.advance(end, skipped);
-
-            if next == terminator && !escaped {
-                return;
-            }
-            escaped = !escaped && next == b'\\';
-        }
-
-        emit_fatal!(self.token_span(), "unterminated {} literal", kind.desc())
-    }
-}
-
-fn trigraph(byte: u8) -> Option<u8> {
-    Some(match byte {
-        b'<' => b'{',
-        b'>' => b'}',
-        b'(' => b'[',
-        b')' => b']',
-        b'=' => b'#',
-        b'/' => b'\\',
-        b'\'' => b'^',
-        b'!' => b'|',
-        b'-' => b'~',
-        _ => return None,
-    })
 }
