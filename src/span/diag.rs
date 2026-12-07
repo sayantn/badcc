@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, IsTerminal as _, Write};
 use std::sync::LazyLock;
 use std::{env, fmt};
@@ -164,15 +165,44 @@ fn write_header(
     let column = span.start.offset - line_starts[start_idx];
 
     let style = level.style();
-    let file_display = String::from_utf8_lossy(span.start.file.as_bytes());
 
+    write_filename(out, span.start.file.as_bytes())?;
     writeln!(
         out,
-        "{file_display}:{}:{}: {style}{}{style:#}: {message}",
+        ":{}:{}: {style}{}{style:#}: {message}",
         span.start.line,
         column + 1,
         level.desc(),
     )
+}
+
+fn write_filename(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let mut unescaped = Cow::Borrowed(bytes);
+    if bytes.contains(&b'\\') {
+        let mut buf = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\'
+                && let Some(&next @ (b'\\' | b'"')) = bytes.get(i + 1)
+            {
+                buf.push(next);
+                i += 2;
+            } else {
+                buf.push(bytes[i]);
+                i += 1;
+            }
+        }
+        unescaped = Cow::Owned(buf);
+    }
+
+    for ch in String::from_utf8_lossy(&unescaped).chars() {
+        if ch.is_control() {
+            write!(out, "{}", ch.escape_default())?;
+        } else {
+            write!(out, "{ch}")?;
+        }
+    }
+    Ok(())
 }
 
 fn write_single(

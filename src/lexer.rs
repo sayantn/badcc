@@ -127,7 +127,7 @@ impl Lexer {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let source = SourceFile::open(path)?;
-        let file = QuotedData::intern(path.as_os_str().as_encoded_bytes());
+        let file = intern_filename(path.as_os_str().as_encoded_bytes());
         Ok(Self::new(source, file))
     }
 
@@ -301,7 +301,7 @@ impl Lexer {
         self.lex(whitespace)
     }
 
-    pub fn next_header_name(&mut self) -> Option<(HeaderKind, QuotedData, Span)> {
+    pub fn next_header_name(&mut self) -> Option<(HeaderKind, &'static [u8], Span)> {
         self.skip_horizontal_whitespace()?;
 
         let &first = &self.bytes.get(self.offset)?;
@@ -320,11 +320,7 @@ impl Lexer {
                 let end = content_start + rel;
                 self.offset = end + 1;
                 let span = self.finish_span();
-                Some((
-                    kind,
-                    QuotedData::intern_static(&self.bytes[content_start..end]),
-                    span,
-                ))
+                Some((kind, &self.bytes[content_start..end], span))
             }
             rel => {
                 self.offset = rel.map_or(self.bytes.len(), |rel| content_start + rel);
@@ -699,4 +695,21 @@ impl Lexer {
         self.sync_edits();
         None
     }
+}
+
+fn intern_filename(raw: &[u8]) -> QuotedData {
+    if !raw.iter().any(|&b| matches!(b, b'\\' | b'"' | b'\n')) {
+        return QuotedData::intern(raw);
+    }
+
+    let mut buf = Vec::with_capacity(raw.len() + 4);
+    for &b in raw {
+        match b {
+            b'\\' => buf.extend_from_slice(b"\\\\"),
+            b'"' => buf.extend_from_slice(b"\\\""),
+            b'\n' => buf.extend_from_slice(b"\\n"),
+            _ => buf.push(b),
+        }
+    }
+    QuotedData::intern(&buf)
 }

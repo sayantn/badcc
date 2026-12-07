@@ -670,6 +670,13 @@ fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
         }
     }
 
+    if !is_valid_string_body(&bytes) {
+        emit_fatal!(
+            span,
+            "stringification does not produce a valid string literal"
+        );
+    }
+
     ExpToken {
         tok: PpToken {
             kind: Quoted(QuotedKind::String, QuotedData::intern(&bytes)),
@@ -678,6 +685,23 @@ fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
         },
         hideset: Hideset::EMPTY,
     }
+}
+
+fn is_valid_string_body(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return false,
+            b'\\' => {
+                if bytes.get(i + 1).is_none() {
+                    return false;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 fn paste_tokens(lhs: ExpToken, rhs: ExpToken, span: Span) -> ExpToken {

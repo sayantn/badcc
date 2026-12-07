@@ -1,7 +1,7 @@
 use std::iter::FusedIterator;
 
 use super::hideset::ExpToken;
-use crate::{Expansion, HeaderKind, Lexer, PpToken, QuotedData, Span, Whitespace};
+use crate::{Expansion, HeaderKind, Lexer, PpToken, Span, Whitespace};
 
 #[derive(Debug)]
 pub(super) struct FileStream {
@@ -41,7 +41,7 @@ impl FileStream {
         }
     }
 
-    pub(super) fn next_header_name(&mut self) -> Option<(HeaderKind, QuotedData, Span)> {
+    pub(super) fn next_header_name(&mut self) -> Option<(HeaderKind, &'static [u8], Span)> {
         if let Some((lexer, expansion)) = self.includes.last_mut() {
             let (kind, name, span) = lexer.next_header_name()?;
             Some((kind, name, span.with_parent(*expansion)))

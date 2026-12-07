@@ -3,13 +3,14 @@ mod filestream;
 mod hideset;
 mod macros;
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedData, QuotedKind, Span,
-    TargetOptions, Whitespace,
+    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedKind, Span, TargetOptions,
+    Whitespace,
 };
 use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
@@ -322,7 +323,7 @@ impl Preprocessor {
         let (kind, name, header_span) =
             if let Some((kind, name, span)) = self.source.inner_mut().next_header_name() {
                 self.warn_trailing_tokens("include");
-                (kind, name, span)
+                (kind, name.into(), span)
             } else {
                 let mut tokens = Vec::new();
                 self.ctx.expand_tokens(
@@ -332,7 +333,7 @@ impl Preprocessor {
                 parse_expanded_include(&tokens, dir_span)
             };
 
-        if name == QuotedData::EMPTY {
+        if name.is_empty() {
             emit_fatal!(header_span, "empty filename in `#include`");
         }
 
@@ -341,12 +342,12 @@ impl Preprocessor {
             emit_fatal!(include_site, "#include nested too deeply");
         }
 
-        let lexer = self.resolve_include(kind, name, include_site);
+        let lexer = self.resolve_include(kind, &name, include_site);
         self.source.inner_mut().push(lexer, include_site);
     }
 
-    fn resolve_include(&self, kind: HeaderKind, name: QuotedData, include_site: Span) -> Lexer {
-        let path_str = str::from_utf8(name.as_bytes()).unwrap_or_else(|_| {
+    fn resolve_include(&self, kind: HeaderKind, name: &[u8], include_site: Span) -> Lexer {
+        let path_str = str::from_utf8(name).unwrap_or_else(|_| {
             emit_fatal!(include_site, "non-UTF-8 path in `#include` directive")
         });
         let rel = Path::new(path_str);
@@ -442,13 +443,16 @@ impl Preprocessor {
     }
 }
 
-fn parse_expanded_include(tokens: &[PpToken], dir_span: Span) -> (HeaderKind, QuotedData, Span) {
+fn parse_expanded_include(
+    tokens: &[PpToken],
+    dir_span: Span,
+) -> (HeaderKind, Cow<'static, [u8]>, Span) {
     match tokens {
         [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::String, data) = tok.kind => {
             if let Some(extra) = rest.first() {
                 emit_warn!(extra.span, "extra tokens at end of `#include` directive");
             }
-            (HeaderKind::Quoted, data, tok.span)
+            (HeaderKind::Quoted, data.as_bytes().into(), tok.span)
         }
         [lt, rest @ ..] if lt.kind == PpTokenKind::Punct(Punct::Lt) => {
             // Find the *first* `>`, not `tokens.last()`, so `<a.h> <b.h>` warns instead of
@@ -474,7 +478,7 @@ fn parse_expanded_include(tokens: &[PpToken], dir_span: Span) -> (HeaderKind, Qu
 
             (
                 HeaderKind::Angled,
-                QuotedData::intern(&bytes),
+                bytes.into(),
                 lt.span.merge(rest[gt_idx].span),
             )
         }
