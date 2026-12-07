@@ -22,7 +22,7 @@ impl FileStream {
     }
 
     pub(super) fn depth(&self) -> usize {
-        self.includes.len() + 1
+        self.includes.len()
     }
 
     pub(super) fn current(&self) -> &Lexer {

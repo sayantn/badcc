@@ -205,6 +205,7 @@ preintern! {
 
         // --- Special Preprocessor Identifiers ---
         DEFINED  => "defined",
+        ONCE     => "once",
         __LINE__ => "__LINE__",
         __FILE__ => "__FILE__",
         __DATE__ => "__DATE__",

@@ -8,11 +8,12 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use hashbrown::HashSet;
 use hashbrown::hash_map::Entry;
 
 use crate::{
-    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedKind, Span, TargetOptions,
-    Whitespace,
+    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedKind, SourceFile, Span,
+    TargetOptions, Whitespace,
 };
 use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
@@ -32,8 +33,10 @@ pub struct Preprocessor {
     ctx: MacroExpansionCtx,
     cond_stack: Vec<CondFrame>,
     include_dirs: Vec<PathBuf>,
-    temp: Vec<ExpToken>,
+    pragma_once: HashSet<SourceFile>,
     target: TargetOptions,
+
+    temp: Vec<ExpToken>,
 }
 
 impl Preprocessor {
@@ -43,8 +46,10 @@ impl Preprocessor {
             ctx: MacroExpansionCtx::new(),
             cond_stack: Vec::new(),
             include_dirs: include_dirs.to_vec(),
-            temp: Vec::new(),
+            pragma_once: HashSet::new(),
             target,
+
+            temp: Vec::new(),
         }
     }
 
@@ -344,7 +349,9 @@ impl Preprocessor {
         }
 
         let lexer = self.resolve_include(kind, &name, include_site);
-        self.source.inner_mut().push(lexer, include_site);
+        if !self.pragma_once.contains(&lexer.source()) {
+            self.source.inner_mut().push(lexer, include_site);
+        }
     }
 
     fn resolve_include(&self, kind: HeaderKind, name: &[u8], include_site: Span) -> Lexer {
@@ -444,7 +451,18 @@ impl Preprocessor {
     }
 
     fn handle_pragma(&mut self, _dir_span: Span) {
-        // currently no pragmas are supported
+        let Some(tok) = self.source.inner_mut().next_in_line() else {
+            return;
+        };
+        if tok.kind == PpTokenKind::Ident(Ident::ONCE) {
+            if self.source.inner().depth() == 0 {
+                emit_warn!(tok.span, "`#pragma once` in main file");
+            }
+            self.pragma_once
+                .insert(self.source.inner().current().source());
+            self.warn_trailing_tokens("pragma once");
+            return;
+        }
         self.source.inner_mut().current_mut().skip_line();
     }
 
