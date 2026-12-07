@@ -358,15 +358,16 @@ impl Preprocessor {
         }
 
         // For `#include "..."`, check the physical directory of the current file first
-        if kind == HeaderKind::Quoted
-            && let Some(cur_dir) = include_site.start.src.path().parent()
-            && let Some(lexer) = try_open_header(&cur_dir.join(rel), include_site)
-        {
-            return lexer;
+        if kind == HeaderKind::Quoted {
+            let parent = self.source.inner().current().path().parent().unwrap();
+
+            if let Some(lexer) = try_open_header(&join_dir(parent, rel), include_site) {
+                return lexer;
+            }
         }
 
         for dir in &self.include_dirs {
-            if let Some(lexer) = try_open_header(&dir.join(rel), include_site) {
+            if let Some(lexer) = try_open_header(&join_dir(&dir, rel), include_site) {
                 return lexer;
             }
         }
@@ -483,6 +484,14 @@ fn parse_expanded_include(
             )
         }
         _ => emit_fatal!(dir_span, "`#include` expects \"FILENAME\" or <FILENAME>"),
+    }
+}
+
+fn join_dir(dir: &Path, rel: &Path) -> PathBuf {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        rel.to_path_buf()
+    } else {
+        dir.join(rel)
     }
 }
 

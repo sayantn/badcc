@@ -107,6 +107,7 @@ fn trigraph(byte: u8) -> Option<u8> {
 pub struct Lexer {
     bytes: &'static [u8],
 
+    path: Box<Path>,
     source: SourceFile,
     offset: usize,
     start_offset: usize,
@@ -125,20 +126,18 @@ pub struct Lexer {
 
 impl Lexer {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
-        let source = SourceFile::open(path)?;
+        let path = Box::from(path.as_ref());
+        let source = SourceFile::open(&path)?;
         let file = intern_filename(path.as_os_str().as_encoded_bytes());
-        Ok(Self::new(source, file))
-    }
 
-    pub fn new(source: SourceFile, file: QuotedData) -> Self {
         let next_edit_offset = source
             .edits()
             .first()
             .map_or(usize::MAX, |e| e.logical_offset);
 
-        Self {
+        Ok(Self {
             bytes: source.logical_bytes(),
+            path,
             source,
             offset: 0,
             start_offset: 0,
@@ -150,7 +149,11 @@ impl Lexer {
             edit_idx: 0,
             next_edit_offset,
             at_bol: true,
-        }
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn source(&self) -> SourceFile {
