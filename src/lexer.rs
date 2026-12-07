@@ -160,10 +160,6 @@ impl Lexer {
         self.source
     }
 
-    pub fn line(&self) -> usize {
-        self.line
-    }
-
     pub fn set_line(&mut self, line: usize) {
         self.line = line;
     }
@@ -173,6 +169,7 @@ impl Lexer {
     }
 
     pub fn set_file(&mut self, file: QuotedData) {
+        debug_assert!(self.at_bol || self.offset == self.bytes.len());
         self.file = file;
     }
 
@@ -351,11 +348,18 @@ impl Lexer {
                         self.line += 1;
                     }
                     b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.offset += 1,
-                    b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
-                        self.mark_start();
-                        self.offset += 2;
-                        self.block_comment();
-                    }
+                    b'/' => match self.bytes.get(self.offset + 1) {
+                        Some(&b'*') => {
+                            self.mark_start();
+                            self.offset += 2;
+                            self.block_comment();
+                        }
+                        Some(&b'/') => {
+                            self.offset += 2;
+                            self.line_comment();
+                        }
+                        _ => self.at_bol = false,
+                    },
                     b'#' => {
                         self.mark_start();
                         self.offset += 1;
@@ -530,12 +534,20 @@ impl Lexer {
                     self.offset += 1;
                     ws |= Whitespace::Space;
                 }
-                b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
-                    self.mark_start();
-                    self.offset += 2;
-                    self.block_comment();
-                    ws |= Whitespace::Space;
-                }
+                b'/' => match self.bytes.get(self.offset + 1) {
+                    Some(&b'*') => {
+                        self.mark_start();
+                        self.offset += 2;
+                        self.block_comment();
+                        ws |= Whitespace::Space;
+                    }
+                    Some(&b'/') => {
+                        self.offset += 2;
+                        self.line_comment();
+                        ws |= Whitespace::Space;
+                    }
+                    _ => break,
+                },
                 _ => break,
             }
         }
@@ -564,12 +576,20 @@ impl Lexer {
                     self.offset += 1;
                     ws = Whitespace::Space;
                 }
-                b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
-                    self.mark_start();
-                    self.offset += 2;
-                    self.block_comment();
-                    ws = Whitespace::Space;
-                }
+                b'/' => match self.bytes.get(self.offset + 1) {
+                    Some(&b'*') => {
+                        self.mark_start();
+                        self.offset += 2;
+                        self.block_comment();
+                        ws = Whitespace::Space;
+                    }
+                    Some(&b'/') => {
+                        self.offset += 2;
+                        self.line_comment();
+                        ws = Whitespace::Space;
+                    }
+                    _ => return Some(ws),
+                },
                 _ => return Some(ws),
             }
         }
@@ -597,6 +617,13 @@ impl Lexer {
         emit_fatal!(open_span, "unterminated block comment")
     }
 
+    fn line_comment(&mut self) {
+        match memchr::memchr(b'\n', &self.bytes[self.offset..]) {
+            Some(rel) => self.offset += rel,
+            None => self.offset = self.bytes.len(),
+        }
+    }
+
     fn ident(&mut self) -> PpTokenKind {
         let start = self.start_offset;
         let mut i = self.offset;
@@ -619,7 +646,8 @@ impl Lexer {
         while let Some(&b) = self.bytes.get(i)
             && (b.is_ascii_alphanumeric()
                 || matches!(b, b'_' | b'.')
-                || (matches!(b, b'+' | b'-') && matches!(self.bytes[i - 1], b'e' | b'E')))
+                || (matches!(b, b'+' | b'-')
+                    && matches!(self.bytes[i - 1], b'e' | b'E' | b'p' | b'P')))
         {
             i += 1;
         }
@@ -677,11 +705,18 @@ impl Lexer {
                     self.at_bol = true;
                     return Some(());
                 }
-                b'/' if self.bytes.get(self.offset + 1) == Some(&b'*') => {
-                    self.mark_start();
-                    self.offset += 2;
-                    self.block_comment();
-                }
+                b'/' => match self.bytes.get(self.offset + 1) {
+                    Some(&b'*') => {
+                        self.mark_start();
+                        self.offset += 2;
+                        self.block_comment();
+                    }
+                    Some(&b'/') => {
+                        self.offset += 2;
+                        self.line_comment();
+                    }
+                    _ => self.offset += 1,
+                },
                 b'"' | b'\'' => {
                     self.mark_start();
                     self.offset += 1;
