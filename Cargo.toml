@@ -13,6 +13,13 @@ memchr        = "2.8.3"
 terminal_size = "0.4.4"
 unicode-width = "0.2.3"
 
+[dev-dependencies]
+libtest-mimic = "0.8.2"
+
+[[test]]
+name    = "pp"
+harness = false
+
 [lints.rust]
 trivial_numeric_casts = "warn"
 unit_bindings         = "warn"

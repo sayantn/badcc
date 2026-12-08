@@ -1,0 +1,5 @@
+const char *root_abc = "abc.h";
+const char *foo_def = "foo/def.h";
+const char *foo_abc = "foo/abc.h";
+const char *sys_h = "inc/sys.h";
+int only_once;
