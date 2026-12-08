@@ -401,3 +401,72 @@ const fn in_range(size: Size, min: Size, max: Size) -> bool {
     let b = size.bytes();
     min.bytes() <= b && b <= max.bytes()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_conversions_and_limits() {
+        for (bytes, size) in [
+            (1, Size::B1),
+            (2, Size::B2),
+            (4, Size::B4),
+            (8, Size::B8),
+            (16, Size::B16),
+        ] {
+            assert_eq!(Size::try_from_bytes(bytes), Some(size));
+            assert_eq!(Size::try_from_bits(bytes * 8), Some(size));
+        }
+
+        for bad in [0, 3, 5, 12, 32] {
+            assert_eq!(Size::try_from_bytes(bad), None);
+        }
+        for bad in [0, 1, 4, 24, 96] {
+            assert_eq!(Size::try_from_bits(bad), None);
+        }
+
+        assert_eq!(Size::B1.signed_min(), -128);
+        assert_eq!(Size::B1.signed_max(), 127);
+        assert_eq!(Size::B1.unsigned_max(), 255);
+        assert_eq!(Size::B16.signed_min(), i128::MIN);
+        assert_eq!(Size::B16.signed_max(), i128::MAX);
+        assert_eq!(Size::B16.unsigned_max(), u128::MAX);
+    }
+
+    #[test]
+    fn builder_validation() {
+        let base = TargetOptions::X86_64_LINUX.to_builder();
+
+        let bad_short = TargetOptionsBuilder {
+            short: TypeLayout::CHAR,
+            ..base
+        };
+        assert_eq!(bad_short.try_build(), Err(TargetError::InvalidShort));
+
+        let bad_long = TargetOptionsBuilder {
+            long: TypeLayout::natural(Size::B2),
+            ..base
+        };
+        assert_eq!(bad_long.try_build(), Err(TargetError::InvalidLong));
+
+        let bad_ll = TargetOptionsBuilder {
+            long: TypeLayout::natural(Size::B16),
+            long_long: TypeLayout::natural(Size::B8),
+            ..base
+        };
+        assert_eq!(bad_ll.try_build(), Err(TargetError::InvalidLongLong));
+
+        let bad_size_t = TargetOptionsBuilder {
+            size_rank: IntRank::Int,
+            ..base
+        };
+        assert_eq!(bad_size_t.try_build(), Err(TargetError::InvalidSizeRank));
+
+        let bad_wchar = TargetOptionsBuilder {
+            wchar_rank: IntRank::Long,
+            ..base
+        };
+        assert_eq!(bad_wchar.try_build(), Err(TargetError::InvalidWchar));
+    }
+}

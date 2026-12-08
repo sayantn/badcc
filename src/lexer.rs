@@ -128,6 +128,10 @@ impl Lexer {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = Box::from(path.as_ref());
         let source = SourceFile::open(&path)?;
+        Ok(Self::from_bytes(path, source))
+    }
+
+    pub(crate) fn from_bytes(path: Box<Path>, source: SourceFile) -> Self {
         let file = intern_filename(path.as_os_str().as_encoded_bytes());
 
         let next_edit_offset = source
@@ -135,7 +139,7 @@ impl Lexer {
             .first()
             .map_or(usize::MAX, |e| e.logical_offset);
 
-        Ok(Self {
+        Self {
             bytes: source.logical_bytes(),
             path,
             source,
@@ -149,7 +153,7 @@ impl Lexer {
             edit_idx: 0,
             next_edit_offset,
             at_bol: true,
-        })
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -750,4 +754,105 @@ fn intern_filename(raw: &[u8]) -> QuotedData {
         }
     }
     QuotedData::intern(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase12_clean_is_zero_copy() {
+        let (logical, edits) = preprocess_phase12(b"int x = 1;\n");
+        assert!(logical.is_none());
+        assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn phase12_splices_and_trigraphs() {
+        // Basic splice (LF + CRLF) and trigraph splice `??/\n`.
+        let (logical, edits) = preprocess_phase12(b"a\\\nb\\\r\nc??/\nd\n");
+        assert_eq!(logical.as_deref(), Some(b"abcd\n".as_slice()));
+        assert_eq!(edits.len(), 3);
+        assert_eq!(
+            (
+                edits[0].logical_offset,
+                edits[0].phys_delta,
+                edits[0].line_delta
+            ),
+            (1, 2, 1)
+        );
+        assert_eq!(
+            (
+                edits[1].logical_offset,
+                edits[1].phys_delta,
+                edits[1].line_delta
+            ),
+            (2, 5, 2)
+        );
+        assert_eq!(
+            (
+                edits[2].logical_offset,
+                edits[2].phys_delta,
+                edits[2].line_delta
+            ),
+            (3, 9, 3)
+        );
+
+        // Adjacent trigraph + splice (`??=\\\n`) merges at logical_offset 1 while keeping prev_was_trigraph.
+        let (logical, edits) = preprocess_phase12(b"??=\\\nx\n");
+        assert_eq!(logical.as_deref(), Some(b"#x\n".as_slice()));
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].logical_offset, 1);
+        assert_eq!(edits[0].phys_delta, 4);
+        assert_eq!(edits[0].line_delta, 1);
+        assert!(edits[0].prev_was_trigraph);
+
+        // Splice before trigraph (`\\\n??=`) stays two distinct edits (offsets 0 and 1).
+        let (logical, edits) = preprocess_phase12(b"\\\n??=\n");
+        assert_eq!(logical.as_deref(), Some(b"#\n".as_slice()));
+        assert_eq!(edits.len(), 2);
+        assert!(!edits[0].prev_was_trigraph);
+        assert!(edits[1].prev_was_trigraph);
+    }
+
+    fn lex_all(src: &[u8]) -> Vec<PpToken> {
+        let path: Box<Path> = Box::from(Path::new("test.c"));
+        let sf = SourceFile::from_bytes(path.clone(), src.to_vec());
+        let mut lexer = Lexer::from_bytes(path, sf);
+        let mut toks = Vec::new();
+        while let Some(tok) = lexer.next_token() {
+            toks.push(tok);
+        }
+        toks
+    }
+
+    #[test]
+    fn intern_filename_escaping() {
+        assert_eq!(intern_filename(b"a/b.c").as_bytes(), b"a/b.c");
+        assert_eq!(intern_filename(b"a\\b\"c\nd").as_bytes(), br#"a\\b\"c\nd"#);
+    }
+
+    #[test]
+    fn lexer_spans_comments_and_hex_floats() {
+        // Spliced identifier `fo\\\no`, `//` comment with splice, hex float `0x1.fp-4`.
+        let toks = lex_all(b"fo\\\no // skip \\\nstill comment\n0x1.fp-4\n");
+        assert_eq!(toks.len(), 2);
+
+        assert_eq!(toks[0].kind, PpTokenKind::Ident(Ident::intern("foo")));
+        assert_eq!(
+            (
+                toks[0].span.start.offset,
+                toks[0].span.len,
+                toks[0].span.line()
+            ),
+            (0, 5, 1)
+        );
+
+        assert_eq!(
+            toks[1].kind,
+            PpTokenKind::Number(PpNumber::intern("0x1.fp-4"))
+        );
+        assert_eq!(toks[1].span.line(), 4);
+        assert_eq!(toks[1].whitespace, Whitespace::Newline);
+    }
 }

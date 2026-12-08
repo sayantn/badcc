@@ -257,3 +257,30 @@ pub enum HeaderKind {
     Quoted,
     Angled,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitespace_lattice_and_take() {
+        let mut ws = Whitespace::None;
+        ws |= Whitespace::Space;
+        assert_eq!(ws, Whitespace::Space);
+        ws |= Whitespace::Newline;
+        assert_eq!(ws, Whitespace::Newline);
+        assert_eq!(ws & Whitespace::Space, Whitespace::Space);
+        assert_eq!(ws.take(), Whitespace::Newline);
+        assert_eq!(ws, Whitespace::None);
+    }
+
+    #[test]
+    fn write_bytes_and_display() {
+        let mut buf = Vec::new();
+        let wide = PpTokenKind::Quoted(QuotedKind::WideString, QuotedData::intern(b"hi\\n"));
+        wide.write_bytes(&mut buf);
+        assert_eq!(buf, b"L\"hi\\n\"");
+        assert_eq!(wide.to_string(), "L\"hi\\n\"");
+        assert_eq!(PpTokenKind::Misc(0x01).to_string(), "\\x01");
+    }
+}

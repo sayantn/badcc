@@ -552,3 +552,48 @@ fn process(op: BinaryOp, span: Span, lhs: TargetInt, rhs: TargetInt, eval: bool)
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Lexer, SourceFile};
+    use std::path::Path;
+
+    fn eval(expr: &str, target: TargetOptions) -> bool {
+        let path: Box<Path> = Box::from(Path::new("expr.c"));
+        let sf = SourceFile::from_bytes(path.clone(), format!("{expr}\n").into_bytes());
+        let mut lex = Lexer::from_bytes(path, sf);
+        let mut toks = Vec::new();
+        while let Some(t) = lex.next_token() {
+            toks.push(t);
+        }
+        let span = toks[0].span;
+        parse(toks, span, target)
+    }
+
+    #[test]
+    fn suffixes() {
+        for ok in [
+            "", "u", "U", "l", "L", "ll", "LL", "ul", "UL", "ull", "ULL", "llu", "LLU",
+        ] {
+            assert_eq!(check_suffix(ok.as_bytes()), Some(!ok.contains(['u', 'U'])));
+        }
+        for bad in ["lL", "Ll", "lll", "lul", "uu", "f"] {
+            assert_eq!(check_suffix(bad.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn expressions_and_short_circuit() {
+        let t = TargetOptions::X86_64_LINUX;
+        assert!(eval("1 + 2 * 3 == 7", t));
+        assert!(!eval("0 && (1 / 0)", t));
+        assert!(eval("1 || (1 / 0)", t));
+        assert!(eval("0 ? (1 / 0) : 42 == 42", t));
+        assert!(eval("0x1e == 30 && 010 == 8", t));
+        assert!(eval("-1 < 0 && -1 > 0U", t));
+        assert!(eval("1LL << 62 == 0x4000000000000000ULL", t));
+        assert!(eval("'a' == 97 && L'\\x41' == 65", t));
+        assert!(eval("UNKNOWN_IDENT == 0", t));
+    }
+}

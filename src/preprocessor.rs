@@ -542,3 +542,72 @@ fn try_open_header(path: &Path, span: Span) -> Option<Lexer> {
         Err(err) => emit_fatal!(span, "failed to read `{}`: {err}", path.display()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceFile;
+
+    fn pp(src: &str) -> String {
+        let path: Box<Path> = Box::from(Path::new("test.c"));
+        let sf = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
+        let mut pp = Preprocessor::new(
+            Lexer::from_bytes(path, sf),
+            &[],
+            TargetOptions::X86_64_LINUX,
+        );
+        let mut out = Vec::new();
+        let mut chunk = Vec::new();
+        let mut first = true;
+        while pp.next_chunk(&mut chunk) {
+            for tok in chunk.drain(..) {
+                if !first && tok.whitespace.is_space() {
+                    out.push(b' ');
+                }
+                first = false;
+                tok.kind.write_bytes(&mut out);
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn join_dir_cases() {
+        assert_eq!(
+            join_dir(Path::new(""), Path::new("a.h")),
+            PathBuf::from("a.h")
+        );
+        assert_eq!(
+            join_dir(Path::new("."), Path::new("a.h")),
+            PathBuf::from("a.h")
+        );
+        assert_eq!(
+            join_dir(Path::new("./"), Path::new("a.h")),
+            PathBuf::from("a.h")
+        );
+        assert_eq!(
+            join_dir(Path::new("inc"), Path::new("a.h")),
+            PathBuf::from("inc/a.h")
+        );
+    }
+
+    #[test]
+    fn macros_hideset_stringify_and_paste() {
+        assert_eq!(pp("#define A B\n#define B A\nA\n"), "A");
+        assert_eq!(pp("#define S(x) #x\nS(a  \"b\"  c)\n"), r#""a \"b\" c""#);
+        assert_eq!(pp("#define CAT(a, b) a ## b\nCAT(foo, 123)\n"), "foo123");
+        assert_eq!(pp("#define ID(x) x\nID()\n"), "");
+    }
+
+    #[test]
+    fn conditionals_line_and_comments() {
+        let src = "\
+#if 0
+// don't trip on apostrophe
+#endif
+#line 100 \"virt.c\"
+__LINE__ __FILE__
+";
+        assert_eq!(pp(src), "100 \"virt.c\"");
+    }
+}

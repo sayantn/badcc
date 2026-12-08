@@ -423,3 +423,74 @@ static TERMINAL_WIDTH: LazyLock<usize> = LazyLock::new(|| {
         .filter(|&w| w > 0)
         .unwrap_or(100)
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Location, QuotedData, SourceFile};
+    use std::path::Path;
+
+    #[test]
+    fn filename_unescaping_and_sanitizing() {
+        let mut out = Vec::new();
+        write_filename(&mut out, br#"C:\\dir\\\"a\"\x01"#).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"C:\dir\"a"\x01"#);
+
+        let mut ctrl = Vec::new();
+        write_filename(&mut ctrl, b"a\nb\x1bc").unwrap();
+        assert_eq!(String::from_utf8(ctrl).unwrap(), r"a\nb\u{1b}c");
+    }
+
+    #[test]
+    fn windowed_line_tabs_and_ellipsis() {
+        let win = format_windowed_line("\t", "x", "", 4, 80);
+        assert_eq!(win.before, "    ");
+        assert_eq!(win.pad, 4);
+        assert_eq!(win.caret_len, 1);
+
+        let long_before = "a".repeat(60);
+        let long_after = "b".repeat(60);
+        let win = format_windowed_line(&long_before, "ERR", &long_after, 4, 40);
+        assert!(win.left_dots && win.right_dots);
+        assert_eq!(win.highlighted, "ERR");
+        assert_eq!(win.caret_len, 3);
+    }
+
+    #[test]
+    fn lines_cover_ignores_logical_line_collisions() {
+        let src = SourceFile::from_bytes(Box::from(Path::new("t.c")), b"aaa\nbbb\n".to_vec());
+        let file = QuotedData::intern(b"t.c");
+        // Different physical lines, same logical line (e.g. after `#line 1`).
+        let line1 = Span::new(
+            Location {
+                src,
+                offset: 0,
+                file,
+                line: 1,
+            },
+            3,
+        );
+        let line2 = Span::new(
+            Location {
+                src,
+                offset: 4,
+                file,
+                line: 1,
+            },
+            3,
+        );
+        assert!(!lines_cover(line1, line2));
+        assert!(lines_cover(
+            line1,
+            Span::new(
+                Location {
+                    src,
+                    offset: 1,
+                    file,
+                    line: 1
+                },
+                1
+            )
+        ));
+    }
+}

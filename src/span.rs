@@ -67,7 +67,7 @@ impl SourceFile {
         })
     }
 
-    fn from_bytes(path: Box<Path>, mut bytes: Vec<u8>) -> Self {
+    pub(crate) fn from_bytes(path: Box<Path>, mut bytes: Vec<u8>) -> Self {
         if !bytes.ends_with(b"\n") {
             bytes.push(b'\n');
         }
@@ -417,4 +417,46 @@ fn record(span: Span, level: Level, message: fmt::Arguments<'_>) {
 thread_local! {
     static ERRORS: Cell<usize> = const { Cell::new(0) };
     static WARNINGS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_span(src: SourceFile, offset: usize, len: usize, line: usize) -> Span {
+        Span::new(
+            Location {
+                src,
+                offset,
+                file: QuotedData::intern(b"t.c"),
+                line,
+            },
+            len,
+        )
+    }
+
+    #[test]
+    fn merge_and_root_across_frames() {
+        let src = SourceFile::from_bytes(Box::from(Path::new("t.c")), b"abcdef\n".to_vec());
+        let call = mk_span(src, 0, 2, 1);
+        let inc = mk_span(src, 4, 2, 1).enter_include();
+        let in_inc = mk_span(src, 0, 1, 1).with_parent(inc);
+        let mac = in_inc.enter_macro(Ident::intern("M"));
+        let a = mk_span(src, 1, 1, 1).with_parent(mac);
+        let b = mk_span(src, 3, 2, 1).with_parent(mac);
+
+        // `root()` unwinds macros but stops at `#include`.
+        assert_eq!(a.root().start.offset, in_inc.start.offset);
+        assert_eq!(a.root().parent, Some(inc));
+
+        // Same-frame merge spans [1..5); cross-frame merge walks to common ancestor.
+        let m = a.merge(b);
+        assert_eq!((m.start.offset, m.len), (1, 4));
+        assert_eq!(call.merge(a).start.offset, 0);
+
+        // Self-merge preserves `Paste`, distinct-span merge collapses to `mac`.
+        let pasted = mk_span(src, 1, 1, 1).enter_paste(a, b, mac);
+        assert_eq!(pasted.merge(pasted).parent, pasted.parent);
+        assert_eq!(pasted.merge(b).parent, Some(mac));
+    }
 }

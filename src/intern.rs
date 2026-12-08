@@ -225,3 +225,25 @@ preintern! {
         EMPTY => b"",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keywords_and_dedup() {
+        assert!(Ident::AUTO.is_keyword());
+        assert!(Ident::WHILE.is_keyword());
+        assert!(!Ident::IFDEF.is_keyword());
+        assert!(!Ident::MAIN.is_keyword());
+        assert!(!Ident::intern("my_var").is_keyword());
+
+        assert_eq!(Ident::intern("while"), Ident::WHILE);
+        assert_eq!(Ident::intern("foo_bar"), Ident::intern_static("foo_bar"));
+        assert_eq!(PpNumber::intern("0"), PpNumber::ZERO);
+        assert_eq!(
+            QuotedData::intern(b"abc"),
+            QuotedData::intern_static(b"abc")
+        );
+    }
+}

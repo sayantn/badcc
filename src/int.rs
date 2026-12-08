@@ -290,3 +290,68 @@ pub enum DivError {
     /// `INT_MIN / -1` or `INT_MIN % -1` on a signed type.
     SignedOverflow,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_and_unsigned_overflow() {
+        let i8_max = TargetInt::try_from_i128(127, Size::B1, true).unwrap();
+        let i8_min = TargetInt::try_from_i128(-128, Size::B1, true).unwrap();
+        let one = TargetInt::try_from_i128(1, Size::B1, true).unwrap();
+
+        assert_eq!(i8_max.overflowing_add(one), (i8_min, true));
+        assert_eq!(i8_min.overflowing_sub(one), (i8_max, true));
+        assert_eq!(i8_min.overflowing_neg(), (i8_min, true));
+
+        let big = TargetInt::from_u128_trunc(u128::MAX, Size::B16, false);
+        let u128_one = TargetInt::from_u128_trunc(1, Size::B16, false);
+        assert_eq!(
+            big.overflowing_add(u128_one),
+            (TargetInt::zero(Size::B16, false), true)
+        );
+
+        let a = TargetInt::try_from_i128(16, Size::B1, true).unwrap();
+        let b = TargetInt::try_from_i128(8, Size::B1, true).unwrap();
+        assert_eq!(a.overflowing_mul(b), (i8_min, true));
+    }
+
+    #[test]
+    fn div_rem_and_shifts() {
+        let i8_min = TargetInt::try_from_i128(-128, Size::B1, true).unwrap();
+        let neg_one = TargetInt::try_from_i128(-1, Size::B1, true).unwrap();
+        let zero = TargetInt::zero(Size::B1, true);
+
+        assert_eq!(i8_min.div(zero), Err(DivError::ByZero));
+        assert_eq!(i8_min.rem(zero), Err(DivError::ByZero));
+        assert_eq!(i8_min.div(neg_one), Err(DivError::SignedOverflow));
+        assert_eq!(i8_min.rem(neg_one), Err(DivError::SignedOverflow));
+
+        // Arithmetic right shift preserves sign; shift count >= width wraps and flags overflow.
+        let one = TargetInt::try_from_i128(1, Size::B1, true).unwrap();
+        let eight = TargetInt::try_from_i128(8, Size::B1, true).unwrap();
+        assert_eq!(
+            i8_min.overflowing_shr(one),
+            (
+                TargetInt::try_from_i128(-64, Size::B1, true).unwrap(),
+                false
+            )
+        );
+        assert_eq!(one.overflowing_shl(eight), (one, true));
+        assert_eq!(
+            one.overflowing_shl(neg_one),
+            (TargetInt::from_i128_trunc(-128, Size::B1, true), true)
+        );
+    }
+
+    #[test]
+    fn cast_sign_and_zero_extension() {
+        let neg = TargetInt::try_from_i128(-1, Size::B1, true).unwrap();
+        assert_eq!(neg.cast(Size::B4, true).sign_extended(), -1);
+        assert_eq!(neg.cast(Size::B4, false).raw(), 0xffff_ffff);
+
+        let u8_max = TargetInt::from_u128_trunc(255, Size::B1, false);
+        assert_eq!(u8_max.cast(Size::B4, true).sign_extended(), 255);
+    }
+}
