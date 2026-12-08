@@ -1,3 +1,4 @@
 int a = 100;
 const char *f = "virtual.c";
 int b = 200;
+int c = 300;

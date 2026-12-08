@@ -14,3 +14,21 @@ int F = F(2);
 
 #undef A
 A
+
+#define f(a) a * g
+#define g(a) f(a)
+f(2)(9)
+
+#define R(x) (1 + R(x))
+R(R(2))
+
+#define G F
+G(2)
+
+ADD((1, 2), 3)
+
+#define HASH #
+HASH
+
+#define PLUS +
+PLUS PLUS

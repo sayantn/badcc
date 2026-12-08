@@ -1,3 +1,9 @@
 ok_defined
 ok_arith
 ok_chars_and_sign
+ok_ternary_sign
+ok_ternary_assoc
+ok_dead_overflow
+ok_defined_noparen
+ok_escapes
+ok_empty_macro
