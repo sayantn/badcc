@@ -556,13 +556,11 @@ fn process(op: BinaryOp, span: Span, lhs: TargetInt, rhs: TargetInt, eval: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Lexer, SourceFile};
+    use crate::Lexer;
     use std::path::Path;
 
     fn eval(expr: &str, target: TargetOptions) -> bool {
-        let path: Box<Path> = Box::from(Path::new("expr.c"));
-        let sf = SourceFile::from_bytes(path.clone(), format!("{expr}\n").into_bytes());
-        let mut lex = Lexer::from_bytes(path, sf);
+        let mut lex = Lexer::from_bytes(Path::new("expr.c"), format!("{expr}\n").into_bytes());
         let mut toks = Vec::new();
         while let Some(t) = lex.next_token() {
             toks.push(t);

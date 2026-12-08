@@ -546,13 +546,10 @@ fn try_open_header(path: &Path, span: Span) -> Option<Lexer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SourceFile;
 
     fn pp(src: &str) -> String {
-        let path: Box<Path> = Box::from(Path::new("test.c"));
-        let sf = SourceFile::from_bytes(path.clone(), src.as_bytes().to_vec());
         let mut pp = Preprocessor::new(
-            Lexer::from_bytes(path, sf),
+            Lexer::from_bytes(Path::new("test.c"), src.as_bytes().to_vec()),
             &[],
             TargetOptions::X86_64_LINUX,
         );

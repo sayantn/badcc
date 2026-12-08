@@ -128,10 +128,16 @@ impl Lexer {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = Box::from(path.as_ref());
         let source = SourceFile::open(&path)?;
-        Ok(Self::from_bytes(path, source))
+        Ok(Self::new(path, source))
     }
 
-    pub(crate) fn from_bytes(path: Box<Path>, source: SourceFile) -> Self {
+    pub fn from_bytes(path: &Path, bytes: Vec<u8>) -> Self {
+        let path: Box<Path> = path.into();
+        let source = SourceFile::from_bytes(path.clone(), bytes);
+        Self::new(path, source)
+    }
+
+    fn new(path: Box<Path>, source: SourceFile) -> Self {
         let file = intern_filename(path.as_os_str().as_encoded_bytes());
 
         let next_edit_offset = source
@@ -816,9 +822,7 @@ mod tests {
     }
 
     fn lex_all(src: &[u8]) -> Vec<PpToken> {
-        let path: Box<Path> = Box::from(Path::new("test.c"));
-        let sf = SourceFile::from_bytes(path.clone(), src.to_vec());
-        let mut lexer = Lexer::from_bytes(path, sf);
+        let mut lexer = Lexer::from_bytes(Path::new("test.c"), src.to_vec());
         let mut toks = Vec::new();
         while let Some(tok) = lexer.next_token() {
             toks.push(tok);
