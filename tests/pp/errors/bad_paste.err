@@ -1,6 +1,6 @@
 bad_paste.c:1:21: error: pasting `+` and `-` does not give a valid preprocessing token
 1 | #define CAT(a, b) a ## b
-  |                     ^^
+  |                   ~ ^^ ~
 bad_paste.c:2:1: note: in expansion of macro `CAT`
 2 | CAT(+, -)
   | ^^^^^^^^^

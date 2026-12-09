@@ -1,8 +1,8 @@
 use std::iter::Peekable;
 
 use crate::{
-    DivError, PpToken, PpTokenKind, Punct, QuotedKind, Size, Span, TargetInt, TargetOptions,
-    TypeLayout,
+    DivError, PpToken, PpTokenKind, Punct, QuotedKind, Size, Span, Spanned, TargetInt,
+    TargetOptions, TypeLayout,
 };
 
 pub(crate) fn parse(
@@ -43,53 +43,68 @@ fn parse_expr(
     min_bp: u8,
     eval: bool,
     target: TargetOptions,
-) -> Option<TargetInt> {
+) -> Option<Spanned<TargetInt>> {
     let size = target.long_long().size();
     let token = tokens.next()?;
     let span = token.span;
 
     let mut lhs = match token.kind {
-        PpTokenKind::Ident(_) => TargetInt::zero(size, true),
-        PpTokenKind::Number(number) => eval_int_literal(number.as_str().as_bytes(), span, size),
+        PpTokenKind::Ident(_) => Spanned::new(TargetInt::zero(size, true), span),
+        PpTokenKind::Number(number) => Spanned::new(
+            eval_int_literal(number.as_str().as_bytes(), span, size),
+            span,
+        ),
         PpTokenKind::Quoted(kind, data) if kind.is_char() => {
             let c = eval_char_literal(data.as_bytes(), kind.is_wide(), span, target);
-            c.cast(size, c.is_signed())
+            Spanned::new(c.cast(size, c.is_signed()), span)
         }
         PpTokenKind::Quoted(_, _) => {
             emit_fatal!(span, "invalid token in preprocessor expression");
         }
         PpTokenKind::Punct(Punct::LParen) => {
-            if matches!(
-                tokens.peek().map(|t| t.kind),
-                Some(PpTokenKind::Punct(Punct::RParen))
-            ) {
-                emit_fatal!(span, "missing expression between `(` and `)`");
+            if let Some(PpToken {
+                kind: PpTokenKind::Punct(Punct::RParen),
+                span: rparen,
+                ..
+            }) = tokens.peek().copied()
+            {
+                emit_fatal!(span.merge(rparen), "missing expression between `(` and `)`");
             }
             let Some(inner) = parse_expr(tokens, 0, eval, target) else {
                 emit_fatal!(span, "missing `)` in expression");
             };
-            match tokens.next().map(|t| t.kind) {
-                Some(PpTokenKind::Punct(Punct::RParen)) => inner,
-                _ => emit_fatal!(span, "missing `)` in expression"),
+            match tokens.next() {
+                Some(PpToken {
+                    kind: PpTokenKind::Punct(Punct::RParen),
+                    span: rparen,
+                    ..
+                }) => Spanned::new(inner.node, span.merge(rparen)),
+                Some(tok) => emit_fatal!(tok.span, [span], "missing `)` in expression"),
+                None => emit_fatal!(span, "missing `)` in expression"),
             }
         }
         PpTokenKind::Punct(punct @ (Punct::Plus | Punct::Minus | Punct::Bang | Punct::Tilde)) => {
             let Some(rhs) = parse_expr(tokens, 21, eval, target) else {
                 emit_fatal!(span, "operator `{punct}` has no right operand");
             };
-            match punct {
-                Punct::Plus => rhs,
+            let val = match punct {
+                Punct::Plus => rhs.node,
                 Punct::Minus => {
                     let (val, ov) = rhs.overflowing_neg();
                     if eval && rhs.is_signed() && ov {
-                        emit_warn!(span, "integer overflow in preprocessor expression");
+                        emit_warn!(
+                            span,
+                            [rhs.span],
+                            "integer overflow in preprocessor expression"
+                        );
                     }
                     val
                 }
                 Punct::Bang => TargetInt::from_bool(rhs.is_zero(), size, true),
                 Punct::Tilde => rhs.bitnot(),
                 _ => unreachable!(),
-            }
+            };
+            Spanned::new(val, span.merge(rhs.span))
         }
         PpTokenKind::Punct(punct)
             if BinaryOp::from_punct(punct).is_some() || punct == Punct::Question =>
@@ -114,26 +129,28 @@ fn parse_expr(
                 break;
             }
 
-            let span = tokens.next().unwrap().span;
+            let q_span = tokens.next().unwrap().span;
             let cond = !lhs.is_zero();
 
             let Some(then_val) = parse_expr(tokens, 0, eval && cond, target) else {
-                emit_fatal!(span, "operator `?` has no right operand");
+                emit_fatal!(q_span, "operator `?` has no right operand");
             };
-            let Some(PpToken {
-                kind: PpTokenKind::Punct(Punct::Colon),
-                span,
-                ..
-            }) = tokens.next()
-            else {
-                emit_fatal!(span, "`?` without following `:`");
+            let colon_span = match tokens.next() {
+                Some(PpToken {
+                    kind: PpTokenKind::Punct(Punct::Colon),
+                    span,
+                    ..
+                }) => span,
+                Some(tok) => emit_fatal!(tok.span, [q_span], "`?` without following `:`"),
+                None => emit_fatal!(q_span, "`?` without following `:`"),
             };
             let Some(else_val) = parse_expr(tokens, 1, eval && !cond, target) else {
-                emit_fatal!(span, "operator `:` has no right operand");
+                emit_fatal!(colon_span, "operator `:` has no right operand");
             };
 
             let signed = then_val.is_signed() && else_val.is_signed();
-            lhs = (if cond { then_val } else { else_val }).cast(size, signed);
+            let val = (if cond { then_val.node } else { else_val.node }).cast(size, signed);
+            lhs = Spanned::new(val, lhs.span.merge(else_val.span));
             continue;
         }
 
@@ -146,7 +163,7 @@ fn parse_expr(
             break;
         }
 
-        let span = tokens.next().unwrap().span;
+        let op_span = tokens.next().unwrap().span;
 
         let rhs_eval = match op {
             BinaryOp::LogicalAnd => eval && !lhs.is_zero(),
@@ -154,10 +171,10 @@ fn parse_expr(
             _ => eval,
         };
         let Some(rhs) = parse_expr(tokens, priority + 1, rhs_eval, target) else {
-            emit_fatal!(span, "operator `{punct}` has no right operand");
+            emit_fatal!(op_span, "operator `{punct}` has no right operand");
         };
 
-        lhs = process(op, span, lhs, rhs, eval);
+        lhs = process(op, op_span, lhs, rhs, eval);
     }
 
     Some(lhs)
@@ -474,26 +491,38 @@ fn common_sign(lhs: TargetInt, rhs: TargetInt) -> (TargetInt, TargetInt) {
     (lhs.cast(lhs.size(), signed), rhs.cast(rhs.size(), signed))
 }
 
-fn process(op: BinaryOp, span: Span, lhs: TargetInt, rhs: TargetInt, eval: bool) -> TargetInt {
+fn process(
+    op: BinaryOp,
+    op_span: Span,
+    lhs: Spanned<TargetInt>,
+    rhs: Spanned<TargetInt>,
+    eval: bool,
+) -> Spanned<TargetInt> {
     use BinaryOp::*;
 
+    let span = lhs.span.merge(rhs.span);
     let size = lhs.size();
-    match op {
+    let val = match op {
         LogicalOr => TargetInt::from_bool(!lhs.is_zero() || !rhs.is_zero(), size, true),
         LogicalAnd => TargetInt::from_bool(!lhs.is_zero() && !rhs.is_zero(), size, true),
 
         Shl | Shr => {
             let (val, ov) = if op == Shl {
-                lhs.overflowing_shl(rhs)
+                lhs.overflowing_shl(rhs.node)
             } else {
-                lhs.overflowing_shr(rhs)
+                lhs.overflowing_shr(rhs.node)
             };
             if eval && ov {
                 if rhs.is_negative() {
-                    emit_warn!(span, "negative shift count in preprocessor expression");
+                    emit_warn!(
+                        rhs.span,
+                        [op_span, lhs.span],
+                        "negative shift count in preprocessor expression"
+                    );
                 } else {
                     emit_warn!(
-                        span,
+                        rhs.span,
+                        [op_span, lhs.span],
                         "shift count >= width of type in preprocessor expression"
                     );
                 }
@@ -502,45 +531,51 @@ fn process(op: BinaryOp, span: Span, lhs: TargetInt, rhs: TargetInt, eval: bool)
         }
 
         _ => {
-            let (lhs, rhs) = common_sign(lhs, rhs);
+            let (l, r) = common_sign(lhs.node, rhs.node);
             match op {
-                Or => lhs.bitor(rhs),
-                Xor => lhs.bitxor(rhs),
-                And => lhs.bitand(rhs),
-                Eq => TargetInt::from_bool(lhs == rhs, size, true),
-                Ne => TargetInt::from_bool(lhs != rhs, size, true),
-                Lt => TargetInt::from_bool(lhs < rhs, size, true),
-                Le => TargetInt::from_bool(lhs <= rhs, size, true),
-                Gt => TargetInt::from_bool(lhs > rhs, size, true),
-                Ge => TargetInt::from_bool(lhs >= rhs, size, true),
+                Or => l.bitor(r),
+                Xor => l.bitxor(r),
+                And => l.bitand(r),
+                Eq => TargetInt::from_bool(l == r, size, true),
+                Ne => TargetInt::from_bool(l != r, size, true),
+                Lt => TargetInt::from_bool(l < r, size, true),
+                Le => TargetInt::from_bool(l <= r, size, true),
+                Gt => TargetInt::from_bool(l > r, size, true),
+                Ge => TargetInt::from_bool(l >= r, size, true),
                 Add | Sub | Mul => {
                     let (val, ov) = match op {
-                        Add => lhs.overflowing_add(rhs),
-                        Sub => lhs.overflowing_sub(rhs),
-                        Mul => lhs.overflowing_mul(rhs),
+                        Add => l.overflowing_add(r),
+                        Sub => l.overflowing_sub(r),
+                        Mul => l.overflowing_mul(r),
                         _ => unreachable!(),
                     };
-                    if eval && lhs.is_signed() && ov {
-                        emit_warn!(span, "integer overflow in preprocessor expression");
+                    if eval && l.is_signed() && ov {
+                        emit_warn!(
+                            op_span,
+                            [lhs.span, rhs.span],
+                            "integer overflow in preprocessor expression"
+                        );
                     }
                     val
                 }
                 Div | Rem => {
                     if !eval {
-                        return TargetInt::zero(size, lhs.is_signed());
+                        return Spanned::new(TargetInt::zero(size, l.is_signed()), span);
                     }
-                    let divided = if op == Div {
-                        lhs.div(rhs)
-                    } else {
-                        lhs.rem(rhs)
-                    };
+                    let divided = if op == Div { l.div(r) } else { l.rem(r) };
                     match divided {
                         Ok(val) => val,
-                        Err(DivError::ByZero) => emit_fatal!(span, "division by zero in `#if`"),
+                        Err(DivError::ByZero) => {
+                            emit_fatal!(op_span, [lhs.span, rhs.span], "division by zero in `#if`")
+                        }
                         Err(DivError::SignedOverflow) => {
-                            emit_warn!(span, "integer overflow in preprocessor expression");
+                            emit_warn!(
+                                op_span,
+                                [lhs.span, rhs.span],
+                                "integer overflow in preprocessor expression"
+                            );
                             if op == Div {
-                                lhs
+                                l
                             } else {
                                 TargetInt::zero(size, true)
                             }
@@ -550,7 +585,9 @@ fn process(op: BinaryOp, span: Span, lhs: TargetInt, rhs: TargetInt, eval: bool)
                 LogicalOr | LogicalAnd | Shl | Shr => unreachable!(),
             }
         }
-    }
+    };
+
+    Spanned::new(val, span)
 }
 
 #[cfg(test)]

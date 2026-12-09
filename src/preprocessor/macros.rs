@@ -7,6 +7,7 @@ use jiff::ZonedDateTime;
 
 use super::filestream::TokenSource;
 use super::hideset::{ExpToken, Hideset, HidesetTable};
+use crate::Spanned;
 use crate::{
     Expansion, Ident, PpNumber, PpToken,
     PpTokenKind::{self, *},
@@ -203,6 +204,8 @@ impl MacroExpansionCtx {
             let first_ws = first_op.whitespace() | pending_ws.take();
             i += 1;
 
+            let mut lhs_body_span = first_op.span();
+
             self.push_operand(first_op, &mut exp_frame, raw_args, &mut expanded_args, out);
             if out.len() > chain_start {
                 out[chain_start].whitespace = first_ws;
@@ -223,12 +226,19 @@ impl MacroExpansionCtx {
 
                 if rhs_start == chain_start {
                     out[chain_start].whitespace = first_ws;
+                    lhs_body_span = rhs_op.span();
                 } else {
                     let lhs = out[rhs_start - 1];
                     let rhs = out[rhs_start];
-                    let span = paste_span.enter_paste(lhs.span, rhs.span, exp_frame.get());
-                    out[rhs_start - 1] = paste_tokens(lhs, rhs, span);
+                    let frame = exp_frame.get();
+                    let span = paste_span.enter_paste(lhs.span, rhs.span, frame);
+                    let secondary = [
+                        lhs_body_span.with_parent(frame),
+                        rhs_op.span().with_parent(frame),
+                    ];
+                    out[rhs_start - 1] = paste_tokens(lhs, rhs, span, secondary);
                     out.remove(rhs_start);
+                    lhs_body_span = lhs_body_span.merge(rhs_op.span());
                 }
             }
 
@@ -353,7 +363,7 @@ impl MacroExpansionCtx {
                     emit_fatal!(first.span, "missing `)` after `defined`")
                 };
                 if rparen.kind != Punct(RParen) {
-                    emit_fatal!(rparen.span, "expected `)`, found `{rparen}`")
+                    emit_fatal!(rparen.span, [first.span], "expected `)`, found `{rparen}`")
                 }
                 (ident, rparen.span)
             }
@@ -403,6 +413,14 @@ impl MacroToken {
             Self::Token(tok) => tok.whitespace,
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.whitespace,
             Self::Paste(whitespace, _) => whitespace,
+        }
+    }
+
+    fn span(self) -> Span {
+        match self {
+            Self::Token(tok) => tok.span,
+            Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.span,
+            Self::Paste(_, span) => span,
         }
     }
 
@@ -482,23 +500,27 @@ fn parse_macro_params(
         return Box::default();
     }
 
-    let mut params = Vec::new();
+    let mut params: Vec<Spanned<Ident>> = Vec::new();
     loop {
         let Ident(param) = token.kind else {
             emit_fatal!(token.span, "expected parameter name, found `{token}`")
         };
 
-        if params.contains(&param) {
-            emit_fatal!(token.span, "duplicate macro parameter `{param}`")
+        if let Some(&prev) = params.iter().find(|p| p.node == param) {
+            emit_fatal!(
+                token.span,
+                [prev.span],
+                "duplicate macro parameter `{param}`"
+            )
         }
-        params.push(param);
+        params.push(Spanned::new(param, token.span));
 
         let Some(sep) = stream.next() else {
             emit_fatal!(lparen_span, "unterminated macro parameter list")
         };
 
         match sep.kind {
-            Punct(RParen) => return params.into_boxed_slice(),
+            Punct(RParen) => return params.into_iter().map(|p| p.node).collect(),
             Punct(Comma) => {
                 token = stream
                     .next()
@@ -524,10 +546,8 @@ fn parse_macro_body(
 
     while let Some(token) = stream.next() {
         match token.kind {
-            Pound if params.is_some() => {
-                if let Some(next) = stream.next()
-                    && let Some(idx) = param_idx(next)
-                {
+            Pound if params.is_some() => match stream.next() {
+                Some(next) if let Some(idx) = param_idx(next) => {
                     body.push(MacroToken::Stringify(
                         MacroParam {
                             idx,
@@ -536,10 +556,14 @@ fn parse_macro_body(
                         },
                         next.whitespace,
                     ));
-                } else {
-                    emit_fatal!(token.span, "`#` is not followed by a macro parameter")
                 }
-            }
+                Some(next) => emit_fatal!(
+                    token.span,
+                    [next.span],
+                    "`#` is not followed by a macro parameter"
+                ),
+                None => emit_fatal!(token.span, "`#` is not followed by a macro parameter"),
+            },
             DoublePound => match body.last_mut() {
                 None => emit_fatal!(
                     token.span,
@@ -704,10 +728,11 @@ fn is_valid_string_body(bytes: &[u8]) -> bool {
     true
 }
 
-fn paste_tokens(lhs: ExpToken, rhs: ExpToken, span: Span) -> ExpToken {
+fn paste_tokens(lhs: ExpToken, rhs: ExpToken, span: Span, secondary: [Span; 2]) -> ExpToken {
     let Some(kind) = concat_tokens(lhs.kind, rhs.kind) else {
         emit_fatal!(
             span,
+            [secondary[0], secondary[1]],
             "pasting `{lhs}` and `{rhs}` does not give a valid preprocessing token"
         )
     };

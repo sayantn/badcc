@@ -1,6 +1,6 @@
 backtrace.h:1:21: error: division by zero in `#if`
 1 | #define INNER(x) (1 / (x))
-  |                     ^
+  |                   ~ ^ ~~~
 backtrace.h:2:18: note: in expansion of macro `INNER`
 2 | #define OUTER(x) INNER(x)
   |                  ^^^^^^^^
