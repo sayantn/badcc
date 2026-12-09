@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io::{self, IsTerminal as _, Write};
+use std::ops::Range;
 use std::sync::LazyLock;
 use std::{env, fmt};
 
@@ -41,6 +42,13 @@ impl Level {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Mark {
+    None,
+    Secondary,
+    Primary,
+}
+
 pub(super) fn write_summary(
     out: &mut impl Write,
     warnings: usize,
@@ -59,11 +67,12 @@ pub(super) fn write_summary(
 pub(super) fn write_diag(
     out: &mut impl Write,
     span: Span,
+    secondary: &[Span],
     message: fmt::Arguments<'_>,
     level: Level,
 ) -> io::Result<()> {
     let max_width = *TERMINAL_WIDTH;
-    write_single(out, span, message, level, max_width)?;
+    write_single(out, span, secondary, message, level, max_width)?;
 
     let mut macro_frames = Vec::new();
     let mut include_frames = Vec::new();
@@ -82,6 +91,7 @@ pub(super) fn write_diag(
             write_single(
                 out,
                 call_site,
+                &[],
                 format_args!("in expansion of macro `{name}`"),
                 Level::Note,
                 max_width,
@@ -121,6 +131,7 @@ pub(super) fn write_diag(
                         write_single(
                             out,
                             op,
+                            &[],
                             format_args!("pasted operand here"),
                             Level::Note,
                             max_width,
@@ -135,6 +146,7 @@ pub(super) fn write_diag(
                 write_single(
                     out,
                     arg_span,
+                    &[],
                     format_args!("stringified from here"),
                     Level::Note,
                     max_width,
@@ -204,9 +216,18 @@ fn write_filename(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn project_to_frame(mut sec: Span, target: Span) -> Option<Span> {
+    let target_frame = target.parent.map(Expansion::frame);
+    while sec.parent.map(Expansion::frame) != target_frame {
+        sec = sec.parent?.parent_site();
+    }
+    (sec.start.src == target.start.src).then_some(sec)
+}
+
 fn write_single(
     out: &mut impl Write,
     span: Span,
+    secondary: &[Span],
     message: fmt::Arguments<'_>,
     level: Level,
     max_width: usize,
@@ -218,6 +239,11 @@ fn write_single(
     let span_end = span_start + span.len;
 
     let (start_idx, end_idx) = physical_line_range(span);
+
+    let projected: Vec<Span> = secondary
+        .iter()
+        .filter_map(|&s| project_to_frame(s, span))
+        .collect();
 
     let width = (span.start.line + (end_idx - start_idx))
         .checked_ilog10()
@@ -233,35 +259,37 @@ fn write_single(
         let line_end = line_starts[idx + 1] - 1;
         let line_bytes = file_bytes[line_start..line_end].trim_suffix(b"\r");
 
-        let hl_start = span_start.saturating_sub(line_start).min(line_bytes.len());
-        let hl_end = span_end
-            .min(line_end)
-            .saturating_sub(line_start)
-            .min(line_bytes.len());
+        let clamp_range = |s: usize, e: usize| {
+            let a = s.saturating_sub(line_start).min(line_bytes.len());
+            let b = e
+                .min(line_end)
+                .saturating_sub(line_start)
+                .min(line_bytes.len());
+            a..b
+        };
 
-        let before = String::from_utf8_lossy(&line_bytes[..hl_start]);
-        let highlighted = String::from_utf8_lossy(&line_bytes[hl_start..hl_end]);
-        let after = String::from_utf8_lossy(&line_bytes[hl_end..]);
+        let primary = clamp_range(span_start, span_end);
+        let sec_ranges: Vec<_> = projected
+            .iter()
+            .filter_map(|s| {
+                let s_start = s.start.offset;
+                let s_end = s_start + s.len;
+                (s_end > line_start && s_start < line_end).then(|| clamp_range(s_start, s_end))
+            })
+            .collect();
 
-        let win = format_windowed_line(&before, &highlighted, &after, gutter_width, max_width);
+        let win = format_windowed_line(line_bytes, primary, &sec_ranges, gutter_width, max_width);
         let left = if win.left_dots { "..." } else { "" };
         let right = if win.right_dots { "..." } else { "" };
         let line = span.start.line + (idx - start_idx);
 
-        writeln!(
-            out,
-            "{line:>width$} | {left}{}{style}{}{style:#}{}{right}",
-            win.before, win.highlighted, win.after,
-        )?;
-        writeln!(
-            out,
-            "{:width$} | {:pad$}{style}{:^<caret_len$}{style:#}",
-            "",
-            "",
-            "",
-            pad = win.pad,
-            caret_len = win.caret_len,
-        )?;
+        write!(out, "{line:>width$} | {left}")?;
+        write_styled_source(out, &win.chars, &win.char_marks, style)?;
+        writeln!(out, "{right}")?;
+
+        write!(out, "{:width$} | ", "")?;
+        write_underline(out, &win.col_marks, style)?;
+        writeln!(out)?;
     }
 
     Ok(())
@@ -306,37 +334,60 @@ fn lines_cover(outer: Span, inner: Span) -> bool {
 }
 
 struct WindowedLine {
-    before: String,
-    highlighted: String,
-    after: String,
+    chars: Vec<char>,
+    char_marks: Vec<Mark>,
+    col_marks: Vec<Mark>,
     left_dots: bool,
     right_dots: bool,
-    pad: usize,
-    caret_len: usize,
 }
 
 fn format_windowed_line(
-    before: &str,
-    highlighted: &str,
-    after: &str,
+    line_bytes: &[u8],
+    primary: Range<usize>,
+    secondary: &[Range<usize>],
     gutter_width: usize,
     max_width: usize,
 ) -> WindowedLine {
-    let mut chars = Vec::with_capacity(before.len() + highlighted.len() + after.len());
-    let mut cols = Vec::with_capacity(chars.capacity() + 1);
+    let line = String::from_utf8_lossy(line_bytes);
+    let mut chars = Vec::with_capacity(line.len());
+    let mut char_marks = Vec::with_capacity(line.len());
+    let mut cols = Vec::with_capacity(line.len() + 1);
     cols.push(0);
     let mut cur_col = 0;
 
-    push_segment(before, &mut chars, &mut cols, &mut cur_col);
-    let hl_char_start = chars.len();
-    let span_start = cur_col;
+    let mut primary_col_start = None;
 
-    push_segment(highlighted, &mut chars, &mut cols, &mut cur_col);
-    let hl_char_end = chars.len();
-    let span_end = cur_col;
+    for (byte_idx, ch) in line.char_indices() {
+        let mark = if primary.contains(&byte_idx) {
+            Mark::Primary
+        } else if secondary.iter().any(|r| r.contains(&byte_idx)) {
+            Mark::Secondary
+        } else {
+            Mark::None
+        };
 
-    push_segment(after, &mut chars, &mut cols, &mut cur_col);
+        if mark == Mark::Primary {
+            primary_col_start.get_or_insert(cur_col);
+        }
+
+        if ch == '\t' {
+            let spaces = 4 - (cur_col % 4);
+            for _ in 0..spaces {
+                chars.push(' ');
+                char_marks.push(mark);
+                cur_col += 1;
+                cols.push(cur_col);
+            }
+        } else if !ch.is_control() {
+            chars.push(ch);
+            char_marks.push(mark);
+            cur_col += ch.width().unwrap_or(0);
+            cols.push(cur_col);
+        }
+    }
+
     let total_w = cur_col;
+    let span_start = primary_col_start.unwrap_or(total_w);
 
     let avail = max_width.saturating_sub(gutter_width).max(20);
     let (win_start, win_end, left_dots, right_dots) = if total_w <= avail {
@@ -372,39 +423,96 @@ fn format_windowed_line(
         }
     };
 
-    let hl_s = hl_char_start.clamp(win_start, win_end);
-    let hl_e = hl_char_end.clamp(win_start, win_end);
     let left_pad = if left_dots { 3 } else { 0 };
+    let win_col_start = cols[win_start];
+    let win_col_end = cols[win_end];
+    let mut col_marks = vec![Mark::None; left_pad + (win_col_end - win_col_start)];
+
+    for i in win_start..win_end {
+        let m = char_marks[i];
+        if m == Mark::None {
+            continue;
+        }
+        let c0 = left_pad + (cols[i] - win_col_start);
+        let c1 = left_pad + (cols[i + 1] - win_col_start);
+        for slot in &mut col_marks[c0..c1] {
+            *slot = (*slot).max(m);
+        }
+    }
+
+    // Zero-length or EOL primary span still gets a single `^`.
+    if !col_marks.contains(&Mark::Primary) {
+        let pos = left_pad + span_start.saturating_sub(win_col_start);
+        if pos < col_marks.len() {
+            col_marks[pos] = Mark::Primary;
+        } else {
+            col_marks.resize(pos + 1, Mark::None);
+            col_marks[pos] = Mark::Primary;
+        }
+    }
+
+    // Trim trailing unmarked columns.
+    while col_marks.last() == Some(&Mark::None) {
+        col_marks.pop();
+    }
 
     WindowedLine {
-        before: chars[win_start..hl_s].iter().collect(),
-        highlighted: chars[hl_s..hl_e].iter().collect(),
-        after: chars[hl_e..win_end].iter().collect(),
+        chars: chars[win_start..win_end].to_vec(),
+        char_marks: char_marks[win_start..win_end].to_vec(),
+        col_marks,
         left_dots,
         right_dots,
-        pad: left_pad + span_start.saturating_sub(cols[win_start]),
-        caret_len: span_end
-            .min(cols[win_end])
-            .saturating_sub(span_start)
-            .max(1),
     }
 }
 
-fn push_segment(s: &str, chars: &mut Vec<char>, cols: &mut Vec<usize>, cur_col: &mut usize) {
-    for ch in s.chars() {
-        if ch == '\t' {
-            let spaces = 4 - (*cur_col % 4);
-            for _ in 0..spaces {
-                chars.push(' ');
-                *cur_col += 1;
-                cols.push(*cur_col);
+fn write_styled_source(
+    out: &mut impl Write,
+    chars: &[char],
+    marks: &[Mark],
+    style: Style,
+) -> io::Result<()> {
+    let mut active = false;
+    for (&ch, &m) in chars.iter().zip(marks) {
+        let want = m == Mark::Primary;
+        if want != active {
+            if want {
+                write!(out, "{style}")?;
+            } else {
+                write!(out, "{style:#}")?;
             }
-        } else if !ch.is_control() {
-            chars.push(ch);
-            *cur_col += ch.width().unwrap_or(0);
-            cols.push(*cur_col);
+            active = want;
         }
+        write!(out, "{ch}")?;
     }
+    if active {
+        write!(out, "{style:#}")?;
+    }
+    Ok(())
+}
+
+fn write_underline(out: &mut impl Write, col_marks: &[Mark], style: Style) -> io::Result<()> {
+    let mut active = false;
+    for &m in col_marks {
+        let want = m != Mark::None;
+        if want != active {
+            if want {
+                write!(out, "{style}")?;
+            } else {
+                write!(out, "{style:#}")?;
+            }
+            active = want;
+        }
+        let ch = match m {
+            Mark::None => ' ',
+            Mark::Secondary => '~',
+            Mark::Primary => '^',
+        };
+        write!(out, "{ch}")?;
+    }
+    if active {
+        write!(out, "{style:#}")?;
+    }
+    Ok(())
 }
 
 static USE_COLOR: LazyLock<bool> = LazyLock::new(|| {
@@ -430,6 +538,12 @@ mod tests {
     use crate::{Location, QuotedData, SourceFile};
     use std::path::Path;
 
+    fn render_underline(marks: &[Mark]) -> String {
+        let mut out = Vec::new();
+        write_underline(&mut out, marks, Style::new()).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
     fn filename_unescaping_and_sanitizing() {
         let mut out = Vec::new();
@@ -442,18 +556,24 @@ mod tests {
     }
 
     #[test]
-    fn windowed_line_tabs_and_ellipsis() {
-        let win = format_windowed_line("\t", "x", "", 4, 80);
-        assert_eq!(win.before, "    ");
-        assert_eq!(win.pad, 4);
-        assert_eq!(win.caret_len, 1);
+    fn windowed_line_tabs_ellipsis_and_secondary() {
+        let win = format_windowed_line(b"\tx", 1..2, &[], 4, 80);
+        assert_eq!(win.chars.iter().collect::<String>(), "    x");
+        assert_eq!(render_underline(&win.col_marks), "    ^");
 
-        let long_before = "a".repeat(60);
-        let long_after = "b".repeat(60);
-        let win = format_windowed_line(&long_before, "ERR", &long_after, 4, 40);
+        let line = format!("{}ERR{}", "a".repeat(60), "b".repeat(60));
+        let win = format_windowed_line(line.as_bytes(), 60..63, &[], 4, 40);
         assert!(win.left_dots && win.right_dots);
-        assert_eq!(win.highlighted, "ERR");
-        assert_eq!(win.caret_len, 3);
+        assert_eq!(
+            win.col_marks
+                .iter()
+                .filter(|&&m| m == Mark::Primary)
+                .count(),
+            3
+        );
+
+        let win = format_windowed_line(b"1 * 2 / 0", 6..7, &[0..5, 8..9], 4, 80);
+        assert_eq!(render_underline(&win.col_marks), "~~~~~ ^ ~");
     }
 
     #[test]

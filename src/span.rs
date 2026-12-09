@@ -324,28 +324,51 @@ impl Span {
 
     #[cold]
     pub fn emit_fatal(self, message: fmt::Arguments<'_>) -> ! {
-        record(self, Level::Error, message);
+        self.emit_fatal_with(&[], message)
+    }
+
+    #[cold]
+    pub fn emit_fatal_with(self, secondary: &[Self], message: fmt::Arguments<'_>) -> ! {
+        record(self, secondary, Level::Error, message);
         exit()
     }
 
     #[cold]
     pub fn emit_err(self, message: fmt::Arguments<'_>) {
-        record(self, Level::Error, message);
+        self.emit_err_with(&[], message);
+    }
+
+    #[cold]
+    pub fn emit_err_with(self, secondary: &[Self], message: fmt::Arguments<'_>) {
+        record(self, secondary, Level::Error, message);
     }
 
     #[cold]
     pub fn emit_warn(self, message: fmt::Arguments<'_>) {
-        record(self, Level::Warning, message);
+        self.emit_warn_with(&[], message);
+    }
+
+    #[cold]
+    pub fn emit_warn_with(self, secondary: &[Self], message: fmt::Arguments<'_>) {
+        record(self, secondary, Level::Warning, message);
     }
 
     #[cold]
     pub fn emit_note(self, message: fmt::Arguments<'_>) {
-        record(self, Level::Note, message);
+        self.emit_note_with(&[], message);
+    }
+
+    #[cold]
+    pub fn emit_note_with(self, secondary: &[Self], message: fmt::Arguments<'_>) {
+        record(self, secondary, Level::Note, message);
     }
 }
 
 #[macro_export]
 macro_rules! emit_fatal {
+    ($span:expr, [$($sec:expr),* $(,)?], $($arg:tt)+) => {
+        ($span).emit_fatal_with(&[$($sec),*], ::std::format_args!($($arg)+))
+    };
     ($span:expr, $($arg:tt)+) => {
         ($span).emit_fatal(::std::format_args!($($arg)+))
     };
@@ -353,6 +376,9 @@ macro_rules! emit_fatal {
 
 #[macro_export]
 macro_rules! emit_err {
+    ($span:expr, [$($sec:expr),* $(,)?], $($arg:tt)+) => {
+        ($span).emit_err_with(&[$($sec),*], ::std::format_args!($($arg)+))
+    };
     ($span:expr, $($arg:tt)+) => {
         ($span).emit_err(::std::format_args!($($arg)+))
     };
@@ -360,6 +386,9 @@ macro_rules! emit_err {
 
 #[macro_export]
 macro_rules! emit_warn {
+    ($span:expr, [$($sec:expr),* $(,)?], $($arg:tt)+) => {
+        ($span).emit_warn_with(&[$($sec),*], ::std::format_args!($($arg)+))
+    };
     ($span:expr, $($arg:tt)+) => {
         ($span).emit_warn(::std::format_args!($($arg)+))
     };
@@ -367,6 +396,9 @@ macro_rules! emit_warn {
 
 #[macro_export]
 macro_rules! emit_note {
+    ($span:expr, [$($sec:expr),* $(,)?], $($arg:tt)+) => {
+        ($span).emit_note_with(&[$($sec),*], ::std::format_args!($($arg)+))
+    };
     ($span:expr, $($arg:tt)+) => {
         ($span).emit_note(::std::format_args!($($arg)+))
     };
@@ -405,7 +437,7 @@ fn exit() -> ! {
     process::exit(1);
 }
 
-fn record(span: Span, level: Level, message: fmt::Arguments<'_>) {
+fn record(span: Span, secondary: &[Span], level: Level, message: fmt::Arguments<'_>) {
     match level {
         Level::Error => ERRORS.set(ERRORS.get() + 1),
         Level::Warning => WARNINGS.set(WARNINGS.get() + 1),
@@ -413,7 +445,7 @@ fn record(span: Span, level: Level, message: fmt::Arguments<'_>) {
     }
 
     let mut buf = Vec::with_capacity(512);
-    let _ = diag::write_diag(&mut buf, span, message, level);
+    let _ = diag::write_diag(&mut buf, span, secondary, message, level);
     let _ = io::stderr().lock().write_all(&buf);
 }
 
