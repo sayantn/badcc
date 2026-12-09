@@ -1,11 +1,14 @@
 mod diag;
 
+use std::borrow::Borrow;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::cmp::Ordering;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write as _};
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::{fs, iter, ptr};
@@ -417,6 +420,95 @@ fn record(span: Span, level: Level, message: fmt::Arguments<'_>) {
 thread_local! {
     static ERRORS: Cell<usize> = const { Cell::new(0) };
     static WARNINGS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Spanned<T> {
+    pub node: T,
+    pub span: Span,
+}
+
+impl<T> Spanned<T> {
+    #[inline]
+    pub const fn new(node: T, span: Span) -> Self {
+        Self { node, span }
+    }
+
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Spanned<U> {
+        Spanned {
+            node: f(self.node),
+            span: self.span,
+        }
+    }
+
+    #[inline]
+    pub const fn as_ref(&self) -> Spanned<&T> {
+        Spanned {
+            node: &self.node,
+            span: self.span,
+        }
+    }
+}
+
+impl<T> Deref for Spanned<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.node
+    }
+}
+
+impl<T> DerefMut for Spanned<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.node
+    }
+}
+
+impl<T> AsRef<T> for Spanned<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.node
+    }
+}
+
+impl<T> Borrow<T> for Spanned<T> {
+    #[inline]
+    fn borrow(&self) -> &T {
+        &self.node
+    }
+}
+
+impl<T: PartialEq> PartialEq for Spanned<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+    }
+}
+
+impl<T: Eq> Eq for Spanned<T> {}
+
+impl<T: PartialOrd> PartialOrd for Spanned<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.node.partial_cmp(&other.node)
+    }
+}
+
+impl<T: Ord> Ord for Spanned<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.node.cmp(&other.node)
+    }
+}
+
+impl<T: Hash> Hash for Spanned<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.node.hash(state);
+    }
 }
 
 #[cfg(test)]
