@@ -445,7 +445,9 @@ impl Preprocessor {
             }
         };
 
-        dir_span.push_line_override(line, file);
+        dir_span
+            .merge(tokens.last().unwrap().span)
+            .push_line_override(line, file);
     }
 
     fn handle_pragma(&mut self, _dir_span: Span) {
