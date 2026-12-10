@@ -6,6 +6,7 @@ mod macros;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io;
+use std::num::IntErrorKind;
 use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
@@ -77,6 +78,7 @@ impl Preprocessor {
 
             if token.kind == PpTokenKind::Pound && token.whitespace == Whitespace::Newline {
                 self.handle_directive(token.span);
+                self.source.inner_mut().current_mut().skip_line();
                 continue;
             }
 
@@ -109,7 +111,8 @@ impl Preprocessor {
         let dir_span = pound_span.merge(dir.span);
 
         let PpTokenKind::Ident(name) = dir.kind else {
-            emit_fatal!(dir_span, "invalid preprocessing directive `#{dir}`")
+            emit_err!(dir_span, "invalid preprocessing directive `#{dir}`");
+            return;
         };
         match name {
             Ident::DEFINE => self.handle_define(dir_span),
@@ -125,22 +128,28 @@ impl Preprocessor {
             Ident::WARNING => self.handle_warning(dir_span),
             Ident::LINE => self.handle_line(dir_span),
             Ident::PRAGMA => self.handle_pragma(dir_span),
-            _ => emit_fatal!(dir_span, "invalid preprocessing directive `#{dir}`"),
+            _ => {
+                emit_err!(dir_span, "invalid preprocessing directive `#{dir}`");
+            }
         }
     }
 
     fn handle_define(&mut self, dir_span: Span) {
         let Some(name_tok) = self.source.inner_mut().next_in_line() else {
-            emit_fatal!(dir_span, "no macro name given in `#define` directive");
+            emit_err!(dir_span, "no macro name given in `#define` directive");
+            return;
         };
         let PpTokenKind::Ident(name) = name_tok.kind else {
-            emit_fatal!(name_tok.span, "macro names must be identifiers");
+            emit_err!(name_tok.span, "macro names must be identifiers");
+            return;
         };
         if name == Ident::DEFINED {
-            emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
+            emit_err!(name_tok.span, "`defined` cannot be used as a macro name");
+            return;
         }
         if macros::is_builtin(name) {
-            emit_fatal!(name_tok.span, "redefining builtin macro `{name}`");
+            emit_err!(name_tok.span, "redefining builtin macro `{name}`");
+            return;
         }
 
         let macro_ = Macro::parse(&mut self.source.inner_mut().in_line(), name_tok.span);
@@ -163,16 +172,20 @@ impl Preprocessor {
 
     fn handle_undef(&mut self, dir_span: Span) {
         let Some(name_tok) = self.source.inner_mut().next_in_line() else {
-            emit_fatal!(dir_span, "no macro name given in `#undef` directive")
+            emit_err!(dir_span, "no macro name given in `#undef` directive");
+            return;
         };
         let PpTokenKind::Ident(name) = name_tok.kind else {
-            emit_fatal!(name_tok.span, "macro names must be identifiers");
+            emit_err!(name_tok.span, "macro names must be identifiers");
+            return;
         };
         if name == Ident::DEFINED {
-            emit_fatal!(name_tok.span, "`defined` cannot be used as a macro name");
+            emit_err!(name_tok.span, "`defined` cannot be used as a macro name");
+            return;
         }
         if macros::is_builtin(name) {
-            emit_fatal!(name_tok.span, "undefining builtin macro `{name}`")
+            emit_err!(name_tok.span, "undefining builtin macro `{name}`");
+            return;
         }
         debug!("undef `{name}`");
 
@@ -209,7 +222,8 @@ impl Preprocessor {
             .last()
             .filter(|frame| frame.depth == self.source.inner().depth())
         else {
-            emit_fatal!(dir_span, "`#elif` without `#if`");
+            emit_err!(dir_span, "`#elif` without `#if`");
+            return;
         };
         if frame.seen_else {
             emit_fatal!(dir_span, "`#elif` after `#else`");
@@ -227,7 +241,8 @@ impl Preprocessor {
             .last_mut()
             .filter(|frame| frame.depth == self.source.inner().depth())
         else {
-            emit_fatal!(dir_span, "`#else` without `#if`");
+            emit_err!(dir_span, "`#else` without `#if`");
+            return;
         };
         if frame.seen_else {
             emit_fatal!(dir_span, "`#else` after `#else`");
@@ -241,10 +256,11 @@ impl Preprocessor {
     fn handle_endif(&mut self, dir_span: Span) {
         if self
             .cond_stack
-            .pop()
-            .is_none_or(|frame| frame.depth != self.source.inner().depth())
+            .pop_if(|frame| frame.depth == self.source.inner().depth())
+            .is_none()
         {
-            emit_fatal!(dir_span, "`#endif` without `#if`");
+            emit_err!(dir_span, "`#endif` without `#if`");
+            return;
         }
         self.warn_trailing_tokens("endif");
     }
@@ -270,7 +286,10 @@ impl Preprocessor {
             &mut expr_tokens,
         );
 
-        consts::parse(expr_tokens, dir_span, self.target)
+        consts::parse(expr_tokens, dir_span, self.target).unwrap_or_else(|| {
+            crate::abort_if_errors();
+            unreachable!()
+        })
     }
 
     fn skip_inactive_branch(&mut self) {
@@ -409,9 +428,10 @@ impl Preprocessor {
     fn handle_error(&mut self, dir_span: Span) {
         let msg = self.collect_line_msg();
         if msg.is_empty() {
-            emit_fatal!(dir_span, "#error");
+            emit_err!(dir_span, "#error");
+        } else {
+            emit_err!(dir_span, "#error {msg}");
         }
-        emit_fatal!(dir_span, "#error {msg}");
     }
 
     fn handle_warning(&mut self, dir_span: Span) {
@@ -444,21 +464,38 @@ impl Preprocessor {
         );
 
         let [line_tok, rest @ ..] = tokens.as_slice() else {
-            emit_fatal!(dir_span, "unexpected end of line after `#line`");
+            emit_err!(dir_span, "unexpected end of line after `#line`");
+            return;
         };
-        let line = match line_tok.kind {
-            PpTokenKind::Number(n) if let Ok(v @ 1..) = n.as_str().parse() => v,
-            _ => emit_fatal!(
+
+        let PpTokenKind::Number(n) = line_tok.kind else {
+            emit_err!(
                 line_tok.span,
                 "`{line_tok}` after `#line` is not a positive integer"
-            ),
+            );
+            return;
+        };
+        let line: usize = match n.as_str().parse() {
+            Ok(v @ 1..) => v,
+            Err(e) if *e.kind() == IntErrorKind::PosOverflow => {
+                emit_err!(line_tok.span, "`#line` number `{line_tok}` is out of range");
+                return;
+            }
+            _ => {
+                emit_err!(
+                    line_tok.span,
+                    "`{line_tok}` after `#line` is not a positive integer"
+                );
+                return;
+            }
         };
 
         let file = match rest {
             [] => None,
             [file_tok, extra @ ..] => {
                 let PpTokenKind::Quoted(QuotedKind::String, file) = file_tok.kind else {
-                    emit_fatal!(file_tok.span, "`{file_tok}` is not a valid filename");
+                    emit_err!(file_tok.span, "`{file_tok}` is not a valid filename");
+                    return;
                 };
                 if let Some(tok) = extra.first() {
                     emit_warn!(tok.span, "extra tokens at end of `#line` directive");
@@ -496,7 +533,6 @@ impl Preprocessor {
             self.warn_trailing_tokens("pragma once");
             return;
         }
-        self.source.inner_mut().current_mut().skip_line();
     }
 
     fn warn_trailing_tokens(&mut self, directive: &str) {
@@ -505,7 +541,6 @@ impl Preprocessor {
                 extra.span,
                 "extra tokens at end of `#{directive}` directive"
             );
-            self.source.inner_mut().current_mut().skip_line();
         }
     }
 }

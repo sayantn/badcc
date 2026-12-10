@@ -3,6 +3,7 @@
 #define VAL 123
 #define CAT(a, b) a ## b
 #define XCAT(a, b) CAT(a, b)
+#define CAT3(a, b, c) a ## b ## c
 
 STR(a   "b"   \c)
 STR(VAL)
@@ -13,3 +14,5 @@ CAT(, x)
 CAT(x, )
 CAT(, )
 CAT(V, AL)
+CAT3(fo, , o)
+CAT(L, "hi")

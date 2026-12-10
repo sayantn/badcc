@@ -1,4 +1,7 @@
 ok_defined
+ok_ifdef
+ok_ifndef
+ok_skip_elif
 ok_arith
 ok_chars_and_sign
 ok_ternary_sign

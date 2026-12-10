@@ -1,4 +1,5 @@
 line_and_warn.c:3:1: warning: #warning heads up
 3 | #warning heads up
   | ^^^^^^^^
+
 1 warning generated.

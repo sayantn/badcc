@@ -619,14 +619,16 @@ impl Lexer {
                 b'\\' => match self.bytes.get(i + 1) {
                     Some(&b'\n') => {
                         self.offset = i + 1;
-                        emit_fatal!(self.finish_span(), "newline in {} literal", kind.desc());
+                        emit_err!(self.finish_span(), "newline in {} literal", kind.desc());
+                        return &self.bytes[content_start..i];
                     }
                     Some(_) => i += 2,
                     None => break,
                 },
                 b'\n' => {
                     self.offset = i;
-                    emit_fatal!(self.finish_span(), "newline in {} literal", kind.desc());
+                    emit_err!(self.finish_span(), "newline in {} literal", kind.desc());
+                    return &self.bytes[content_start..i];
                 }
                 _ => unreachable!(),
             }
@@ -741,5 +743,19 @@ mod tests {
         );
         assert_eq!(toks[1].span.line(), 4);
         assert_eq!(toks[1].whitespace, Whitespace::Newline);
+    }
+
+    #[test]
+    fn newline_in_quoted_recovers() {
+        let mut lex = Lexer::from_bytes("t.c", b"\"abc\nint\n".to_vec());
+        let first = lex.next_token().unwrap();
+        assert!(matches!(
+            first.kind,
+            PpTokenKind::Quoted(QuotedKind::String, _)
+        ));
+
+        let second = lex.next_token().unwrap();
+        assert_eq!(second.kind, PpTokenKind::Ident(Ident::intern("int")));
+        assert_eq!(second.whitespace, Whitespace::Newline);
     }
 }

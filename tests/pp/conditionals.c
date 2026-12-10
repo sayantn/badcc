@@ -3,6 +3,20 @@
 ok_defined
 #endif
 
+#ifdef FLAG
+ok_ifdef
+#endif
+
+#ifndef NOPE
+ok_ifndef
+#endif
+
+#if 1
+ok_skip_elif
+#elif 1 / 0
+bad_eval_elif
+#endif
+
 #if 0 && (1 / 0)
 bad_short_circuit
 #elif (1LL << 62) == 0x4000000000000000ULL && 0x1e == 30 && 010 == 8

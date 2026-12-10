@@ -15,7 +15,7 @@ fn main() {
     files.sort();
 
     let oracle = env::var("DIFFTEST").ok().filter(|s| !s.is_empty());
-    let bless = env::var_os("BLESS").is_some_and(|v| v.is_empty() && v != "0");
+    let bless = env::var_os("BLESS").is_some_and(|v| !v.is_empty() && v != "0");
 
     let tests = files
         .into_iter()

@@ -1,4 +1,5 @@
 missing_include.c:1:1: error: `does_not_exist.h`: file not found
 1 | #include "does_not_exist.h"
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
 1 error generated.

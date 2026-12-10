@@ -244,7 +244,8 @@ fn write_single(
         .filter_map(|&s| project_to_frame(s, span))
         .collect();
 
-    let width = (start_line + (end_idx - start_idx))
+    let width = start_line
+        .saturating_add(end_idx - start_idx)
         .checked_ilog10()
         .unwrap_or(0) as usize
         + 1;
@@ -277,7 +278,7 @@ fn write_single(
         let win = format_windowed_line(line_bytes, primary, &sec_ranges, gutter_width, max_width);
         let left = if win.left_dots { "..." } else { "" };
         let right = if win.right_dots { "..." } else { "" };
-        let line = start_line + (idx - start_idx);
+        let line = start_line.saturating_add(idx - start_idx);
 
         write!(out, "{line:>width$} | {left}")?;
         write_styled_source(out, &win.chars, &win.char_marks, style)?;

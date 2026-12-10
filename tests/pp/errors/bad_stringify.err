@@ -1,7 +1,0 @@
-bad_stringify.c:1:14: error: stringification does not produce a valid string literal
-1 | #define S(x) #x
-  |              ^^
-bad_stringify.c:2:1: note: in expansion of macro `S`
-2 | S(\)
-  | ^^^^
-1 error generated.

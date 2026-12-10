@@ -1,4 +1,0 @@
-div_by_zero.c:1:7: error: division by zero in `#if`
-1 | #if 1 / 0
-  |     ~ ^ ~
-1 error generated.

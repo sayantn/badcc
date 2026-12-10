@@ -5,9 +5,17 @@ A
 #define ID(x) x
 #define ADD(a, b) ((a) + (b))
 #define CALL(f, x) f(x)
+#define Z() 42
 ID()
 ADD(1, 2)
 CALL(ID, 99)
+Z()
+Z(  )
+
+ADD(
+    1,
+    2
+)
 
 #define F(x) (x + 1)
 int F = F(2);

@@ -1,0 +1,46 @@
+notfatal.c:1:21: error: pasting `+` and `-` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+notfatal.c:5:1: note: in expansion of macro `CAT`
+5 | CAT(+, -)
+  | ^^^^^^^^^
+
+notfatal.c:2:14: error: stringification does not produce a valid string literal
+2 | #define S(x) #x
+  |              ^^
+notfatal.c:6:1: note: in expansion of macro `S`
+6 | S(\)
+  | ^^^^
+
+notfatal.c:7:1: error: macro `F` passed 2 arguments, but takes just 1
+7 | F(1, 2)
+  | ^^^^^^^
+notfatal.c:3:9: note: macro `F` defined here
+3 | #define F(x) x
+  |         ^
+
+notfatal.c:8:1: error: #error stop here
+8 | #error stop here
+  | ^^^^^^
+
+notfatal.c:9:8: error: macro names must be identifiers
+9 | #undef 123
+  |        ^^^
+
+notfatal.c:10:7: error: `0` after `#line` is not a positive integer
+10 | #line 0
+   |       ^
+
+notfatal.c:11:1: error: invalid preprocessing directive `#bogus`
+11 | #bogus
+   | ^^^^^^
+
+notfatal.c:12:1: error: `#endif` without `#if`
+12 | #endif
+   | ^^^^^^
+
+notfatal.c:13:17: error: newline in string literal
+13 | const char *s = "unterminated
+   |                 ^^^^^^^^^^^^^
+
+9 errors generated.

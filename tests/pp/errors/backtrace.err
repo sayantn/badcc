@@ -8,4 +8,5 @@ backtrace.h:3:5: note: in expansion of macro `OUTER`
 3 | #if OUTER(0)
   |     ^^^^^^^^
 backtrace.c:1:1: note: included from here
+
 1 error generated.

@@ -119,7 +119,10 @@ impl MacroExpansionCtx {
                 if params.is_empty() && args.len() == 1 && args[0].is_empty() {
                     args.clear();
                 }
-                check_arity(name, macro_.span, token.span, params.len(), args.len());
+                if !check_arity(name, macro_.span, token.span, params.len(), args.len()) {
+                    source.pending_ws = token.whitespace & Whitespace::Space;
+                    return None;
+                }
 
                 (args, Some(rparen.hideset))
             } else {
@@ -170,7 +173,17 @@ impl MacroExpansionCtx {
                 continue;
             };
             if token.kind == Ident(Ident::DEFINED) {
-                out.push(self.eval_defined(source, token.tok));
+                let (is_defined, end_span) = self.eval_defined(source, token.tok);
+
+                out.push(PpToken {
+                    kind: Number(if is_defined {
+                        PpNumber::ONE
+                    } else {
+                        PpNumber::ZERO
+                    }),
+                    whitespace: token.whitespace,
+                    span: token.span.merge(end_span),
+                });
             } else {
                 out.push(token.tok);
             }
@@ -242,8 +255,10 @@ impl MacroExpansionCtx {
                         lhs_body_span.with_parent(frame),
                         rhs_op.span().with_parent(frame),
                     ];
-                    out[rhs_start - 1] = paste_tokens(lhs, rhs, span, secondary);
-                    out.remove(rhs_start);
+                    if let Some(pasted) = paste_tokens(lhs, rhs, span, secondary) {
+                        out[rhs_start - 1] = pasted;
+                        out.remove(rhs_start);
+                    }
                     lhs_body_span = lhs_body_span.merge(rhs_op.span());
                 }
             }
@@ -348,44 +363,40 @@ impl MacroExpansionCtx {
         &self,
         source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
         defined_token: PpToken,
-    ) -> PpToken {
+    ) -> (bool, Span) {
         let Some(first) = source.next() else {
-            emit_fatal!(
+            emit_err!(
                 defined_token.span,
                 "operator `defined` requires an identifier"
-            )
+            );
+            return (false, defined_token.span);
         };
 
-        let (ident, end_span) = match first.kind {
-            Ident(ident) => (ident, first.span),
+        match first.kind {
+            Ident(ident) => (self.is_defined(ident), first.span),
             Punct(LParen) => {
                 let Some(token) = source.next() else {
-                    emit_fatal!(first.span, "expected identifier after `(`")
+                    emit_err!(first.span, "expected identifier after `(`");
+                    return (false, first.span);
                 };
                 let Ident(ident) = token.kind else {
-                    emit_fatal!(token.span, "expected identifier, found `{token}`")
+                    emit_err!(token.span, "expected identifier, found `{token}`");
+                    return (false, token.span);
                 };
                 let Some(rparen) = source.next() else {
-                    emit_fatal!(first.span, "missing `)` after `defined`")
+                    emit_err!(first.span, "missing `)` after `defined`");
+                    return (false, token.span);
                 };
                 if rparen.kind != Punct(RParen) {
-                    emit_fatal!(rparen.span, [first.span], "expected `)`, found `{rparen}`")
+                    emit_err!(rparen.span, [first.span], "expected `)`, found `{rparen}`");
+                    return (false, rparen.span);
                 }
-                (ident, rparen.span)
+                (self.is_defined(ident), rparen.span)
             }
-            _ => emit_fatal!(first.span, "expected identifier or `(`, found `{first}`"),
-        };
-
-        let is_defined = self.is_defined(ident);
-
-        PpToken {
-            kind: Number(if is_defined {
-                PpNumber::ONE
-            } else {
-                PpNumber::ZERO
-            }),
-            whitespace: defined_token.whitespace,
-            span: defined_token.span.merge(end_span),
+            _ => {
+                emit_err!(first.span, "expected identifier or `(`, found `{first}`");
+                (false, first.span)
+            }
         }
     }
 }
@@ -646,9 +657,9 @@ fn parse_args(
     }
 }
 
-fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: usize) {
+fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: usize) -> bool {
     if expected == got {
-        return;
+        return true;
     }
 
     let plural = if expected == 1 {
@@ -668,7 +679,7 @@ fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: us
         );
     }
     emit_note!(def_span, "macro `{name}` defined here");
-    crate::abort_if_errors();
+    false
 }
 
 fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
@@ -700,16 +711,19 @@ fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
         }
     }
 
-    if !is_valid_string_body(&bytes) {
-        emit_fatal!(
+    let data = if is_valid_string_body(&bytes) {
+        QuotedData::intern(&bytes)
+    } else {
+        emit_err!(
             span,
             "stringification does not produce a valid string literal"
         );
-    }
+        QuotedData::EMPTY
+    };
 
     ExpToken {
         tok: PpToken {
-            kind: Quoted(QuotedKind::String, QuotedData::intern(&bytes)),
+            kind: Quoted(QuotedKind::String, data),
             whitespace: Whitespace::None,
             span,
         },
@@ -734,24 +748,30 @@ fn is_valid_string_body(bytes: &[u8]) -> bool {
     true
 }
 
-fn paste_tokens(lhs: ExpToken, rhs: ExpToken, span: Span, secondary: [Span; 2]) -> ExpToken {
+fn paste_tokens(
+    lhs: ExpToken,
+    rhs: ExpToken,
+    span: Span,
+    secondary: [Span; 2],
+) -> Option<ExpToken> {
     let Some(kind) = concat_tokens(lhs.kind, rhs.kind) else {
-        emit_fatal!(
+        emit_err!(
             span,
             [secondary[0], secondary[1]],
             "pasting `{lhs}` and `{rhs}` does not give a valid preprocessing token"
-        )
+        );
+        return None;
     };
     trace!("paste `{lhs}` ## `{rhs}` -> `{kind}`");
 
-    ExpToken {
+    Some(ExpToken {
         tok: PpToken {
             kind,
             whitespace: lhs.whitespace,
             span,
         },
         hideset: Hideset::EMPTY,
-    }
+    })
 }
 
 fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {

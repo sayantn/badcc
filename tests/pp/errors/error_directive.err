@@ -1,4 +1,0 @@
-error_directive.c:1:1: error: #error stop here
-1 | #error stop here
-  | ^^^^^^
-1 error generated.

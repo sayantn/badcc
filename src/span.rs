@@ -178,7 +178,7 @@ impl SourceInstance {
             (phys_line, self.0.default_file)
         } else {
             let ov = overrides[idx - 1];
-            let line = ov.logical_line + (phys_line - ov.phys_line);
+            let line = ov.logical_line.saturating_add(phys_line - ov.phys_line);
             (line, ov.file)
         }
     }
@@ -613,6 +613,7 @@ fn emit_summary() {
     }
 
     let mut buf = Vec::with_capacity(64);
+    buf.push(b'\n');
     let _ = diag::write_summary(&mut buf, warnings, errors);
     let _ = io::stderr().lock().write_all(&buf);
 }
@@ -624,6 +625,7 @@ fn exit() -> ! {
 }
 
 fn record(span: Span, secondary: &[Span], level: Level, message: fmt::Arguments<'_>) {
+    let had_diag = ERRORS.get() + WARNINGS.get() > 0;
     match level {
         Level::Error => ERRORS.set(ERRORS.get() + 1),
         Level::Warning => WARNINGS.set(WARNINGS.get() + 1),
@@ -631,8 +633,16 @@ fn record(span: Span, secondary: &[Span], level: Level, message: fmt::Arguments<
     }
 
     let mut buf = Vec::with_capacity(512);
+    if level != Level::Note && had_diag {
+        buf.push(b'\n');
+    }
     let _ = diag::write_diag(&mut buf, span, secondary, message, level);
-    let _ = io::stderr().lock().write_all(&buf);
+
+    if cfg!(test) {
+        eprint!("{}", String::from_utf8_lossy_owned(buf));
+    } else {
+        let _ = io::stderr().lock().write_all(&buf);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
