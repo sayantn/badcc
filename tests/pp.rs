@@ -9,9 +9,13 @@ use libtest_mimic::{Arguments, Failed, Trial};
 fn main() {
     let args = Arguments::from_args();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pp");
+
     let mut files = Vec::new();
     collect_c_files(&root, &mut files);
     files.sort();
+
+    let oracle = env::var("DIFFTEST").ok().filter(|s| !s.is_empty());
+    let bless = env::var_os("BLESS").is_some_and(|v| v.is_empty() && v != "0");
 
     let tests = files
         .into_iter()
@@ -22,7 +26,14 @@ fn main() {
                 .with_extension("")
                 .display()
                 .to_string();
-            Trial::test(name, move || run_fixture(&path))
+
+            let ignored = oracle
+                .as_deref()
+                .is_some_and(|oracle| should_skip_difftest(&path, oracle));
+
+            let oracle = oracle.clone();
+            Trial::test(name, move || run_fixture(&path, oracle.as_deref(), bless))
+                .with_ignored_flag(ignored)
         })
         .collect();
 
@@ -30,10 +41,7 @@ fn main() {
 }
 
 fn collect_c_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(dir).expect("can't read directory").flatten() {
         let path = entry.path();
         if path.is_dir() {
             collect_c_files(&path, out);
@@ -43,21 +51,51 @@ fn collect_c_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn fixture_args(c_path: &Path) -> Vec<String> {
+fn fixture_args(c_path: &Path, dir: &Path) -> Vec<String> {
     let args_path = c_path.with_extension("args");
     if let Ok(extra) = fs::read_to_string(&args_path) {
         extra.split_whitespace().map(str::to_owned).collect()
-    } else if c_path.parent().unwrap().join("inc").is_dir() {
+    } else if dir.join("inc").is_dir() {
         vec!["-I".into(), "inc".into()]
     } else {
         Vec::new()
     }
 }
 
-fn run_fixture(c_path: &Path) -> Result<(), Failed> {
+fn should_skip_difftest(c_path: &Path, oracle: &str) -> bool {
+    let Ok(content) = fs::read_to_string(c_path.with_extension("nodiff")) else {
+        return false;
+    };
+
+    let oracle_name = Path::new(oracle)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(oracle);
+
+    let mut has_entries = false;
+    for line in content.lines() {
+        let entry = line.split('#').next().unwrap().trim();
+        if entry.is_empty() {
+            continue;
+        }
+        has_entries = true;
+        if entry == "all"
+            || oracle_name == entry
+            || oracle_name
+                .strip_prefix(entry)
+                .is_some_and(|rest| rest.starts_with('-'))
+        {
+            return true;
+        }
+    }
+
+    !has_entries
+}
+
+fn run_fixture(c_path: &Path, oracle: Option<&str>, should_bless: bool) -> Result<(), Failed> {
     let dir = c_path.parent().unwrap();
     let file = c_path.file_name().unwrap();
-    let extra_args = fixture_args(c_path);
+    let extra_args = fixture_args(c_path, dir);
 
     let output = Command::new(env!("CARGO_BIN_EXE_badcc"))
         .current_dir(dir)
@@ -68,10 +106,8 @@ fn run_fixture(c_path: &Path) -> Result<(), Failed> {
         .output()
         .map_err(|e| format!("failed to run badcc: {e}"))?;
 
-    if let Ok(oracle) = env::var("DIFFTEST")
-        && !oracle.is_empty()
-    {
-        return difftest(&oracle, dir, file, &extra_args, &output);
+    if let Some(oracle) = oracle {
+        return difftest(oracle, dir, file, &extra_args, &output);
     }
 
     let actual_out = String::from_utf8_lossy(&output.stdout);
@@ -80,7 +116,7 @@ fn run_fixture(c_path: &Path) -> Result<(), Failed> {
     let out_path = c_path.with_extension("out");
     let err_path = c_path.with_extension("err");
 
-    if env::var_os("BLESS").is_some() {
+    if should_bless {
         bless(&out_path, &actual_out)?;
         bless(&err_path, &actual_err)?;
         return Ok(());
