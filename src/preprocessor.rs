@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
 use hashbrown::hash_map::Entry;
+use log::debug;
 
 use crate::{
     HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedKind, SourceFile, Span,
@@ -144,6 +145,8 @@ impl Preprocessor {
 
         let macro_ = Macro::parse(&mut self.source.inner_mut().in_line(), name_tok.span);
 
+        debug!("define `{name}`");
+
         match self.ctx.macros.entry(name) {
             Entry::Vacant(slot) => {
                 slot.insert(macro_);
@@ -171,6 +174,7 @@ impl Preprocessor {
         if macros::is_builtin(name) {
             emit_fatal!(name_tok.span, "undefining builtin macro `{name}`")
         }
+        debug!("undef `{name}`");
 
         self.ctx.macros.remove(&name);
         self.warn_trailing_tokens("undef");
@@ -187,11 +191,15 @@ impl Preprocessor {
         self.warn_trailing_tokens(dir_name.as_str());
 
         let cond = self.ctx.is_defined(name) ^ invert;
+        debug!("#{dir_name} {name} -> {cond}");
+
         self.push_cond(dir_span, cond);
     }
 
     fn handle_if(&mut self, dir_span: Span) {
         let cond = self.eval_if_line(dir_span);
+        debug!("#if -> {cond}");
+
         self.push_cond(dir_span, cond);
     }
 
@@ -291,6 +299,8 @@ impl Preprocessor {
                     return;
                 }
                 Ident::ELSE if nest == 0 => {
+                    debug!("#else -> taking branch");
+
                     let frame = self.cond_stack.last_mut().unwrap();
                     if frame.seen_else {
                         emit_fatal!(dir_span, "`#else` after `#else`");
@@ -306,6 +316,8 @@ impl Preprocessor {
                     }
                 }
                 Ident::ELIF if nest == 0 => {
+                    debug!("#elif -> taking branch");
+
                     let (seen_else, branch_taken) = {
                         let frame = self.cond_stack.last().unwrap();
                         (frame.seen_else, frame.branch_taken)
@@ -349,7 +361,17 @@ impl Preprocessor {
         }
 
         let lexer = self.resolve_include(kind, &name, include_site);
-        if !self.pragma_once.contains(&lexer.source().file()) {
+        if self.pragma_once.contains(&lexer.source().file()) {
+            debug!(
+                "skipping `{}` (#pragma once)",
+                lexer.source().path().display()
+            );
+        } else {
+            debug!(
+                "include `{}` (depth {})",
+                lexer.source().path().display(),
+                self.source.inner().depth() + 1
+            );
             self.source.inner_mut().push(lexer, include_site);
         }
     }
@@ -444,6 +466,7 @@ impl Preprocessor {
                 Some(file)
             }
         };
+        debug!("#line {line} {file:?}");
 
         dir_span
             .merge(tokens.last().unwrap().span)
@@ -454,6 +477,16 @@ impl Preprocessor {
         let Some(tok) = self.source.inner_mut().next_in_line() else {
             return;
         };
+        debug!(
+            "#pragma once `{}`",
+            self.source
+                .inner()
+                .current()
+                .source()
+                .file()
+                .canonical_path()
+                .display(),
+        );
         if tok.kind == PpTokenKind::Ident(Ident::ONCE) {
             if self.source.inner().depth() == 0 {
                 emit_warn!(tok.span, "`#pragma once` in main file");

@@ -4,6 +4,7 @@ use std::ops::Index;
 
 use hashbrown::HashMap;
 use jiff::ZonedDateTime;
+use log::trace;
 
 use super::filestream::TokenSource;
 use super::hideset::{ExpToken, Hideset, HidesetTable};
@@ -101,8 +102,11 @@ impl MacroExpansionCtx {
 
         if let Ident(name) = token.kind
             && let Some(macro_) = self.macros.get(&name)
-            && !self.is_hidden(token.hideset, name)
         {
+            if self.is_hidden(token.hideset, name) {
+                trace!("skip `{name}` (in hideset)");
+                return Some(token);
+            }
             let (args, rparen_hs) = if let Some(params) = &macro_.params {
                 let Some(lparen) = source.peek().filter(|t| t.kind == Punct(LParen)) else {
                     return Some(token);
@@ -187,6 +191,8 @@ impl MacroExpansionCtx {
         out: &mut Vec<ExpToken>,
     ) {
         debug_assert!(out.is_empty());
+
+        trace!("expand `{name}`");
 
         if macro_.body.is_empty() {
             return;
@@ -736,6 +742,8 @@ fn paste_tokens(lhs: ExpToken, rhs: ExpToken, span: Span, secondary: [Span; 2]) 
             "pasting `{lhs}` and `{rhs}` does not give a valid preprocessing token"
         )
     };
+    trace!("paste `{lhs}` ## `{rhs}` -> `{kind}`");
+
     ExpToken {
         tok: PpToken {
             kind,

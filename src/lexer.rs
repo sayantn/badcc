@@ -52,6 +52,8 @@ pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>)
         return (None, Box::default());
     }
 
+    log::debug!("phase 1/2: {} edit(s)", edits.len());
+
     logical.extend_from_slice(&raw[copy_from..]);
     (Some(logical.into_boxed_slice()), edits.into_boxed_slice())
 }

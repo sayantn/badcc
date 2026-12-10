@@ -23,6 +23,8 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    env_logger::init();
+
     let cli = Cli::parse();
 
     let lexer = match Lexer::open(&cli.file) {
