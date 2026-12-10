@@ -16,9 +16,7 @@ pub(crate) fn parse(
         return None;
     }
 
-    let Some(result) = parse_expr(&mut iter, 0, true, target) else {
-        return None;
-    };
+    let result = parse_expr(&mut iter, 0, true, target)?;
 
     if let Some(&token) = iter.peek() {
         let span = token.span;

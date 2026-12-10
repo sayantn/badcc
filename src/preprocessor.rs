@@ -318,8 +318,6 @@ impl Preprocessor {
                     return;
                 }
                 Ident::ELSE if nest == 0 => {
-                    debug!("#else -> taking branch");
-
                     let frame = self.cond_stack.last_mut().unwrap();
                     if frame.seen_else {
                         emit_fatal!(dir_span, "`#else` after `#else`");
@@ -331,12 +329,11 @@ impl Preprocessor {
 
                     self.warn_trailing_tokens("else");
                     if take_branch {
+                        debug!("#else -> taking branch");
                         return;
                     }
                 }
                 Ident::ELIF if nest == 0 => {
-                    debug!("#elif -> taking branch");
-
                     let (seen_else, branch_taken) = {
                         let frame = self.cond_stack.last().unwrap();
                         (frame.seen_else, frame.branch_taken)
@@ -345,6 +342,7 @@ impl Preprocessor {
                         emit_fatal!(dir_span, "`#elif` after `#else`");
                     }
                     if !branch_taken && self.eval_if_line(dir_span) {
+                        debug!("#elif -> taking branch");
                         self.cond_stack.last_mut().unwrap().branch_taken = true;
                         return;
                     }
@@ -514,24 +512,23 @@ impl Preprocessor {
         let Some(tok) = self.source.inner_mut().next_in_line() else {
             return;
         };
-        debug!(
-            "#pragma once `{}`",
-            self.source
-                .inner()
-                .current()
-                .source()
-                .file()
-                .canonical_path()
-                .display(),
-        );
         if tok.kind == PpTokenKind::Ident(Ident::ONCE) {
+            debug!(
+                "#pragma once `{}`",
+                self.source
+                    .inner()
+                    .current()
+                    .source()
+                    .file()
+                    .canonical_path()
+                    .display(),
+            );
             if self.source.inner().depth() == 0 {
                 emit_warn!(tok.span, "`#pragma once` in main file");
             }
             self.pragma_once
                 .insert(self.source.inner().current().source().file());
             self.warn_trailing_tokens("pragma once");
-            return;
         }
     }
 
@@ -541,6 +538,7 @@ impl Preprocessor {
                 extra.span,
                 "extra tokens at end of `#{directive}` directive"
             );
+            self.source.inner_mut().current_mut().skip_line();
         }
     }
 }
