@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let bytes = preprocess_to_vec(lexer, &cli.include_dirs);
+    let bytes = preprocess_to_vec(lexer, cli.include_dirs);
     badcc::abort_if_errors();
 
     let write_res = if let Some(path) = &cli.output {
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn preprocess_to_vec(lexer: Lexer, include_dirs: &[PathBuf]) -> Vec<u8> {
+fn preprocess_to_vec(lexer: Lexer, include_dirs: Vec<PathBuf>) -> Vec<u8> {
     let mut pp = Preprocessor::new(lexer, include_dirs, TargetOptions::X86_64_LINUX);
     let mut out = Vec::new();
     let mut chunk = Vec::new();

@@ -1,5 +1,6 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::{env, fs};
 
 use badcc::{Lexer, PpTokenKind};
@@ -115,9 +116,9 @@ fn run_fixture(c_path: &Path) -> Result<(), Failed> {
 fn difftest(
     oracle: &str,
     dir: &Path,
-    file: &std::ffi::OsStr,
+    file: &OsStr,
     extra_args: &[String],
-    badcc_out: &std::process::Output,
+    badcc_out: &Output,
 ) -> Result<(), Failed> {
     let oracle_out = Command::new(oracle)
         .current_dir(dir)
@@ -166,7 +167,7 @@ fn difftest(
 }
 
 fn lex_kinds(name: &str, bytes: &[u8]) -> Vec<PpTokenKind> {
-    let mut lexer = Lexer::from_bytes(Path::new(name), bytes.to_vec());
+    let mut lexer = Lexer::from_bytes(name, bytes.to_vec());
     let mut kinds = Vec::new();
     while let Some(tok) = lexer.next_token() {
         kinds.push(tok.kind);

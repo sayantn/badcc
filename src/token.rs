@@ -5,7 +5,7 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use crate::{Ident, PpNumber, QuotedData, Span};
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuotedKind {
     Char,
     WideChar,
@@ -14,27 +14,27 @@ pub enum QuotedKind {
 }
 
 impl QuotedKind {
-    pub const fn is_string(self) -> bool {
+    pub fn is_string(self) -> bool {
         matches!(self, Self::String | Self::WideString)
     }
 
-    pub const fn is_char(self) -> bool {
+    pub fn is_char(self) -> bool {
         matches!(self, Self::Char | Self::WideChar)
     }
 
-    pub const fn is_wide(self) -> bool {
+    pub fn is_wide(self) -> bool {
         matches!(self, Self::WideChar | Self::WideString)
     }
 
-    pub const fn terminator(self) -> u8 {
+    pub fn terminator(self) -> u8 {
         if self.is_char() { b'\'' } else { b'"' }
     }
 
-    pub const fn prefix(self) -> &'static [u8] {
+    pub fn prefix(self) -> &'static [u8] {
         if self.is_wide() { b"L" } else { b"" }
     }
 
-    pub const fn desc(self) -> &'static str {
+    pub fn desc(self) -> &'static str {
         match self {
             Self::Char => "character",
             Self::WideChar => "wide character",
@@ -52,7 +52,7 @@ macro_rules! define_punct {
         }
 
         impl Punct {
-            pub const fn as_str(self) -> &'static str {
+            pub fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $str,)*
                 }
@@ -203,7 +203,7 @@ pub enum Whitespace {
 
 impl Whitespace {
     pub fn is_space(self) -> bool {
-        !matches!(self, Self::None)
+        self != Self::None
     }
 
     pub fn take(&mut self) -> Self {

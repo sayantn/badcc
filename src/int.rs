@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::ops::{BitAnd, BitOr, BitXor, Not};
 
 use crate::Size;
 
@@ -10,7 +11,7 @@ pub struct TargetInt {
 }
 
 impl TargetInt {
-    pub const fn zero(size: Size, signed: bool) -> Self {
+    pub fn zero(size: Size, signed: bool) -> Self {
         Self {
             raw: 0,
             size,
@@ -18,15 +19,15 @@ impl TargetInt {
         }
     }
 
-    pub const fn from_bool(val: bool, size: Size, signed: bool) -> Self {
+    pub fn from_bool(val: bool, size: Size, signed: bool) -> Self {
         Self {
-            raw: val as u128,
+            raw: u128::from(val),
             size,
             signed,
         }
     }
 
-    pub const fn from_u128_trunc(val: u128, size: Size, signed: bool) -> Self {
+    pub fn from_u128_trunc(val: u128, size: Size, signed: bool) -> Self {
         Self {
             raw: val & size.mask(),
             size,
@@ -34,7 +35,7 @@ impl TargetInt {
         }
     }
 
-    pub const fn from_i128_trunc(val: i128, size: Size, signed: bool) -> Self {
+    pub fn from_i128_trunc(val: i128, size: Size, signed: bool) -> Self {
         Self {
             raw: val.cast_unsigned() & size.mask(),
             size,
@@ -42,7 +43,7 @@ impl TargetInt {
         }
     }
 
-    pub const fn try_from_u128(val: u128, size: Size, signed: bool) -> Option<Self> {
+    pub fn try_from_u128(val: u128, size: Size, signed: bool) -> Option<Self> {
         let max = if signed {
             size.signed_max().cast_unsigned()
         } else {
@@ -59,7 +60,7 @@ impl TargetInt {
         }
     }
 
-    pub const fn try_from_i128(val: i128, size: Size, signed: bool) -> Option<Self> {
+    pub fn try_from_i128(val: i128, size: Size, signed: bool) -> Option<Self> {
         if signed {
             if val >= size.signed_min() && val <= size.signed_max() {
                 Some(Self {
@@ -81,33 +82,33 @@ impl TargetInt {
         }
     }
 
-    pub const fn size(self) -> Size {
+    pub fn size(self) -> Size {
         self.size
     }
 
-    pub const fn is_signed(self) -> bool {
+    pub fn is_signed(self) -> bool {
         self.signed
     }
 
-    pub const fn raw(self) -> u128 {
+    pub fn raw(self) -> u128 {
         self.raw
     }
 
-    pub const fn sign_extended(self) -> i128 {
+    pub fn sign_extended(self) -> i128 {
         let shift = self.size.shift();
         (self.raw << shift).cast_signed() >> shift
     }
 
-    pub const fn is_zero(self) -> bool {
+    pub fn is_zero(self) -> bool {
         self.raw == 0
     }
 
-    pub const fn is_negative(self) -> bool {
+    pub fn is_negative(self) -> bool {
         self.signed && (self.raw & self.size.sign_bit()) != 0
     }
 
     /// C integer conversion to `(size, signed)` using two's-complement wrap on narrowing.
-    pub const fn cast(self, size: Size, signed: bool) -> Self {
+    pub fn cast(self, size: Size, signed: bool) -> Self {
         let extended = if self.signed {
             self.sign_extended().cast_unsigned()
         } else {
@@ -116,7 +117,7 @@ impl TargetInt {
         Self::from_u128_trunc(extended, size, signed)
     }
 
-    pub const fn overflowing_neg(self) -> (Self, bool) {
+    pub fn overflowing_neg(self) -> (Self, bool) {
         let shift = self.size.shift();
         let (raw, ov) = if self.signed {
             let (res, ov) = (self.raw << shift).cast_signed().overflowing_neg();
@@ -128,8 +129,13 @@ impl TargetInt {
         (Self { raw, ..self }, ov)
     }
 
-    pub const fn overflowing_add(self, rhs: Self) -> (Self, bool) {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+    fn assert_same_type(self, rhs: Self) {
+        assert_eq!(self.size, rhs.size);
+        assert_eq!(self.signed, rhs.signed);
+    }
+
+    pub fn overflowing_add(self, rhs: Self) -> (Self, bool) {
+        self.assert_same_type(rhs);
 
         let shift = self.size.shift();
         let (raw, ov) = if self.signed {
@@ -144,8 +150,8 @@ impl TargetInt {
         (Self { raw, ..self }, ov)
     }
 
-    pub const fn overflowing_sub(self, rhs: Self) -> (Self, bool) {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+    pub fn overflowing_sub(self, rhs: Self) -> (Self, bool) {
+        self.assert_same_type(rhs);
 
         let shift = self.size.shift();
         let (raw, ov) = if self.signed {
@@ -160,8 +166,8 @@ impl TargetInt {
         (Self { raw, ..self }, ov)
     }
 
-    pub const fn overflowing_mul(self, rhs: Self) -> (Self, bool) {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+    pub fn overflowing_mul(self, rhs: Self) -> (Self, bool) {
+        self.assert_same_type(rhs);
 
         let shift = self.size.shift();
         let (raw, ov) = if self.signed {
@@ -178,8 +184,8 @@ impl TargetInt {
 
     /// # Errors
     /// Returns [`DivError::ByZero`] if `rhs == 0`, or [`DivError::SignedOverflow`] for `INT_MIN / -1`.
-    pub const fn div(self, rhs: Self) -> Result<Self, DivError> {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+    pub fn checked_div(self, rhs: Self) -> Result<Self, DivError> {
+        self.assert_same_type(rhs);
 
         if rhs.is_zero() {
             return Err(DivError::ByZero);
@@ -199,8 +205,8 @@ impl TargetInt {
 
     /// # Errors
     /// Returns [`DivError::ByZero`] if `rhs == 0`, or [`DivError::SignedOverflow`] for `INT_MIN % -1`.
-    pub const fn rem(self, rhs: Self) -> Result<Self, DivError> {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+    pub fn checked_rem(self, rhs: Self) -> Result<Self, DivError> {
+        self.assert_same_type(rhs);
 
         if rhs.is_zero() {
             return Err(DivError::ByZero);
@@ -218,16 +224,16 @@ impl TargetInt {
         Ok(Self { raw, ..self })
     }
 
-    pub const fn overflowing_shl(self, rhs: Self) -> (Self, bool) {
-        let bits = self.size.bits() as u128;
+    pub fn overflowing_shl(self, rhs: Self) -> (Self, bool) {
+        let bits = u128::from(self.size.bits());
         let ov = rhs.raw >= bits;
         let amt = rhs.raw & (bits - 1);
         let raw = (self.raw << amt) & self.size.mask();
         (Self { raw, ..self }, ov)
     }
 
-    pub const fn overflowing_shr(self, rhs: Self) -> (Self, bool) {
-        let bits = self.size.bits() as u128;
+    pub fn overflowing_shr(self, rhs: Self) -> (Self, bool) {
+        let bits = u128::from(self.size.bits());
         let ov = rhs.raw >= bits;
         let amt = rhs.raw & (bits - 1);
         let raw = if self.signed {
@@ -237,32 +243,48 @@ impl TargetInt {
         };
         (Self { raw, ..self }, ov)
     }
+}
 
-    pub const fn bitnot(self) -> Self {
+impl Not for TargetInt {
+    type Output = Self;
+
+    fn not(self) -> Self::Output {
         Self {
             raw: (!self.raw) & self.size.mask(),
             ..self
         }
     }
+}
 
-    pub const fn bitand(self, rhs: Self) -> Self {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+impl BitAnd for TargetInt {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        self.assert_same_type(rhs);
         Self {
             raw: self.raw & rhs.raw,
             ..self
         }
     }
+}
 
-    pub const fn bitor(self, rhs: Self) -> Self {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+impl BitOr for TargetInt {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.assert_same_type(rhs);
         Self {
             raw: self.raw | rhs.raw,
             ..self
         }
     }
+}
 
-    pub const fn bitxor(self, rhs: Self) -> Self {
-        assert!(self.size.bytes() == rhs.size.bytes() && self.signed == rhs.signed);
+impl BitXor for TargetInt {
+    type Output = Self;
+
+    fn bitxor(self, rhs: Self) -> Self::Output {
+        self.assert_same_type(rhs);
         Self {
             raw: self.raw ^ rhs.raw,
             ..self
@@ -323,10 +345,10 @@ mod tests {
         let neg_one = TargetInt::try_from_i128(-1, Size::B1, true).unwrap();
         let zero = TargetInt::zero(Size::B1, true);
 
-        assert_eq!(i8_min.div(zero), Err(DivError::ByZero));
-        assert_eq!(i8_min.rem(zero), Err(DivError::ByZero));
-        assert_eq!(i8_min.div(neg_one), Err(DivError::SignedOverflow));
-        assert_eq!(i8_min.rem(neg_one), Err(DivError::SignedOverflow));
+        assert_eq!(i8_min.checked_div(zero), Err(DivError::ByZero));
+        assert_eq!(i8_min.checked_rem(zero), Err(DivError::ByZero));
+        assert_eq!(i8_min.checked_div(neg_one), Err(DivError::SignedOverflow));
+        assert_eq!(i8_min.checked_rem(neg_one), Err(DivError::SignedOverflow));
 
         // Arithmetic right shift preserves sign; shift count >= width wraps and flags overflow.
         let one = TargetInt::try_from_i128(1, Size::B1, true).unwrap();

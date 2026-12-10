@@ -8,7 +8,7 @@ use crate::{
 
 pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>) {
     let mut logical = Vec::new();
-    let mut edits: Vec<Edit> = Vec::new();
+    let mut edits = Vec::<Edit>::new();
     let mut copy_from = 0;
     let mut i = 0;
     let mut phys_delta = 0;
@@ -299,9 +299,7 @@ impl Lexer {
     pub fn skip_to_next_directive(&mut self) -> Option<Span> {
         loop {
             if self.at_bol {
-                let Some(&b) = self.bytes.get(self.offset) else {
-                    return None;
-                };
+                let &b = self.bytes.get(self.offset)?;
                 match b {
                     b' ' | b'\t' | b'\r' | 0x0b | 0x0c | b'\n' => self.offset += 1,
                     b'/' => match self.bytes.get(self.offset + 1) {
@@ -343,9 +341,7 @@ impl Lexer {
         use crate::Punct::*;
         use PpTokenKind::*;
 
-        let Some(&first) = self.bytes.get(self.offset) else {
-            return None;
-        };
+        let &first = self.bytes.get(self.offset)?;
 
         self.mark_start();
         self.offset += 1;

@@ -40,12 +40,12 @@ pub struct Preprocessor {
 }
 
 impl Preprocessor {
-    pub fn new(root: Lexer, include_dirs: &[PathBuf], target: TargetOptions) -> Self {
+    pub fn new(root: Lexer, include_dirs: Vec<PathBuf>, target: TargetOptions) -> Self {
         Self {
             source: TokenSource::new(FileStream::new(root)),
             ctx: MacroExpansionCtx::new(),
             cond_stack: Vec::new(),
-            include_dirs: include_dirs.to_vec(),
+            include_dirs,
             pragma_once: HashSet::new(),
             target,
 
@@ -550,7 +550,7 @@ mod tests {
     fn pp(src: &str) -> String {
         let mut pp = Preprocessor::new(
             Lexer::from_bytes("test.c", src.as_bytes().to_vec()),
-            &[],
+            vec![],
             TargetOptions::X86_64_LINUX,
         );
         let mut out = Vec::new();

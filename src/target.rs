@@ -1,6 +1,7 @@
 //! C target ABI configuration (`CHAR_BIT == 8`).
 //!
 //! `float` is IEEE 754 `f32` and `double` is IEEE 754 `f64` on all targets.
+#![warn(clippy::missing_const_for_fn)]
 
 use std::error::Error;
 use std::{fmt, mem};
@@ -111,6 +112,10 @@ impl Size {
     pub const fn signed_max(self) -> i128 {
         i128::MAX >> self.shift()
     }
+}
+
+const fn max_size(a: Size, b: Size) -> Size {
+    if a.bytes() >= b.bytes() { a } else { b }
 }
 
 /// Validated byte size and alignment of a scalar type.
@@ -230,20 +235,18 @@ impl TargetOptionsBuilder {
         if !in_range(self.int.size(), self.short.size(), Size::B16) {
             return Err(TargetError::InvalidInt);
         }
-        let min_long = if self.int.size().bytes() > Size::B4.bytes() {
-            self.int.size()
-        } else {
-            Size::B4
-        };
-        if !in_range(self.long.size(), min_long, Size::B16) {
+        if !in_range(
+            self.long.size(),
+            max_size(self.int.size(), Size::B4),
+            Size::B16,
+        ) {
             return Err(TargetError::InvalidLong);
         }
-        let min_long_long = if self.long.size().bytes() > Size::B8.bytes() {
-            self.long.size()
-        } else {
-            Size::B8
-        };
-        if !in_range(self.long_long.size(), min_long_long, Size::B16) {
+        if !in_range(
+            self.long_long.size(),
+            max_size(self.long.size(), Size::B8),
+            Size::B16,
+        ) {
             return Err(TargetError::InvalidLongLong);
         }
         if !in_range(self.pointer.size(), Size::B2, Size::B16) {

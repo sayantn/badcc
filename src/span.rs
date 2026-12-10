@@ -328,7 +328,7 @@ pub struct Span {
 
 #[inline]
 fn to_u32(n: usize) -> u32 {
-    debug_assert!(n <= u32::MAX as usize);
+    debug_assert!(u32::try_from(n).is_ok());
     #[expect(
         clippy::cast_possible_truncation,
         reason = "file length is bounded by u32::MAX"
@@ -643,7 +643,7 @@ pub struct Spanned<T> {
 
 impl<T> Spanned<T> {
     #[inline]
-    pub const fn new(node: T, span: Span) -> Self {
+    pub fn new(node: T, span: Span) -> Self {
         Self { node, span }
     }
 
@@ -656,7 +656,7 @@ impl<T> Spanned<T> {
     }
 
     #[inline]
-    pub const fn as_ref(&self) -> Spanned<&T> {
+    pub fn as_ref(&self) -> Spanned<&T> {
         Spanned {
             node: &self.node,
             span: self.span,

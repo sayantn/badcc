@@ -101,7 +101,7 @@ fn parse_expr(
                     val
                 }
                 Punct::Bang => TargetInt::from_bool(rhs.is_zero(), size, true),
-                Punct::Tilde => rhs.bitnot(),
+                Punct::Tilde => !*rhs,
                 _ => unreachable!(),
             };
             Spanned::new(val, span.merge(rhs.span))
@@ -533,9 +533,9 @@ fn process(
         _ => {
             let (l, r) = common_sign(lhs.node, rhs.node);
             match op {
-                Or => l.bitor(r),
-                Xor => l.bitxor(r),
-                And => l.bitand(r),
+                Or => l | r,
+                Xor => l ^ r,
+                And => l & r,
                 Eq => TargetInt::from_bool(l == r, size, true),
                 Ne => TargetInt::from_bool(l != r, size, true),
                 Lt => TargetInt::from_bool(l < r, size, true),
@@ -562,7 +562,11 @@ fn process(
                     if !eval {
                         return Spanned::new(TargetInt::zero(size, l.is_signed()), span);
                     }
-                    let divided = if op == Div { l.div(r) } else { l.rem(r) };
+                    let divided = if op == Div {
+                        l.checked_div(r)
+                    } else {
+                        l.checked_rem(r)
+                    };
                     match divided {
                         Ok(val) => val,
                         Err(DivError::ByZero) => {

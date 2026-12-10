@@ -180,8 +180,7 @@ fn write_header(
     write_filename(out, file.as_bytes())?;
     writeln!(
         out,
-        ":{}:{}: {style}{}{style:#}: {message}",
-        line,
+        ":{line}:{}: {style}{}{style:#}: {message}",
         column + 1,
         level.desc(),
     )
@@ -271,10 +270,8 @@ fn write_single(
         let primary = clamp_range(span.offset(), span.end());
         let sec_ranges: Vec<_> = projected
             .iter()
-            .filter_map(|s| {
-                (s.end() > line_start && s.offset() < line_end)
-                    .then(|| clamp_range(s.offset(), s.end()))
-            })
+            .filter(|s| s.end() > line_start && s.offset() < line_end)
+            .map(|s| clamp_range(s.offset(), s.end()))
             .collect();
 
         let win = format_windowed_line(line_bytes, primary, &sec_ranges, gutter_width, max_width);
