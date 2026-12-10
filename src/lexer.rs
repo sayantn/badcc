@@ -2,8 +2,8 @@ use std::io;
 use std::path::Path;
 
 use crate::{
-    Edit, HeaderKind, Ident, Location, PpNumber, PpToken, PpTokenKind, QuotedData, QuotedKind,
-    SourceFile, Span, Whitespace,
+    Edit, HeaderKind, Ident, PpNumber, PpToken, PpTokenKind, QuotedData, QuotedKind,
+    SourceInstance, Span, Whitespace,
 };
 
 pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>) {
@@ -12,11 +12,10 @@ pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>)
     let mut copy_from = 0;
     let mut i = 0;
     let mut phys_delta = 0;
-    let mut line_delta = 0;
 
     while let Some(rel) = memchr::memchr2(b'\\', b'?', &raw[i..]) {
         i += rel;
-        let Some((consumed, replacement, spliced_line)) = match_phase12_edit(raw, i) else {
+        let Some((consumed, replacement)) = match_phase12_edit(raw, i) else {
             i += 1;
             continue;
         };
@@ -31,19 +30,16 @@ pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>)
 
         let is_trigraph = replacement.is_some();
         phys_delta += consumed - usize::from(is_trigraph);
-        line_delta += usize::from(spliced_line);
 
         let logical_offset = logical.len();
         if let Some(last) = edits.last_mut()
             && last.logical_offset == logical_offset
         {
             last.phys_delta = phys_delta;
-            last.line_delta = line_delta;
         } else {
             edits.push(Edit {
                 logical_offset,
                 phys_delta,
-                line_delta,
                 prev_was_trigraph: is_trigraph,
             });
         }
@@ -60,9 +56,9 @@ pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>)
     (Some(logical.into_boxed_slice()), edits.into_boxed_slice())
 }
 
-fn match_phase12_edit(raw: &[u8], i: usize) -> Option<(usize, Option<u8>, bool)> {
+fn match_phase12_edit(raw: &[u8], i: usize) -> Option<(usize, Option<u8>)> {
     match raw[i] {
-        b'\\' => match_newline(raw, i + 1).map(|nl| (1 + nl, None, true)),
+        b'\\' => match_newline(raw, i + 1).map(|nl| (1 + nl, None)),
         b'?' => {
             if raw.get(i + 1) != Some(&b'?') {
                 return None;
@@ -71,9 +67,9 @@ fn match_phase12_edit(raw: &[u8], i: usize) -> Option<(usize, Option<u8>, bool)>
             if rep == b'\\'
                 && let Some(nl) = match_newline(raw, i + 3)
             {
-                Some((3 + nl, None, true))
+                Some((3 + nl, None))
             } else {
-                Some((3, Some(rep), false))
+                Some((3, Some(rep)))
             }
         }
         _ => unreachable!(),
@@ -107,15 +103,10 @@ fn trigraph(byte: u8) -> Option<u8> {
 pub struct Lexer {
     bytes: &'static [u8],
 
-    path: Box<Path>,
-    source: SourceFile,
+    source: SourceInstance,
     offset: usize,
     start_offset: usize,
     start_phys: usize,
-
-    file: QuotedData,
-    line: usize,
-    start_line: usize,
 
     phys_delta: usize,
     edit_idx: usize,
@@ -126,35 +117,27 @@ pub struct Lexer {
 
 impl Lexer {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = Box::from(path.as_ref());
-        let source = SourceFile::open(&path)?;
-        Ok(Self::new(path, source))
+        Ok(Self::new(SourceInstance::open(path)?))
     }
 
-    pub fn from_bytes(path: &Path, bytes: Vec<u8>) -> Self {
-        let path: Box<Path> = path.into();
-        let source = SourceFile::from_bytes(path.clone(), bytes);
-        Self::new(path, source)
+    pub fn from_bytes(path: impl AsRef<Path>, bytes: Vec<u8>) -> Self {
+        Self::new(SourceInstance::from_bytes(path, bytes))
     }
 
-    fn new(path: Box<Path>, source: SourceFile) -> Self {
-        let file = intern_filename(path.as_os_str().as_encoded_bytes());
+    fn new(source: SourceInstance) -> Self {
+        let data = source.file();
 
-        let next_edit_offset = source
+        let next_edit_offset = data
             .edits()
             .first()
             .map_or(usize::MAX, |e| e.logical_offset);
 
         Self {
-            bytes: source.logical_bytes(),
-            path,
+            bytes: data.logical_bytes(),
             source,
             offset: 0,
             start_offset: 0,
             start_phys: 0,
-            file,
-            line: 1,
-            start_line: 1,
             phys_delta: 0,
             edit_idx: 0,
             next_edit_offset,
@@ -162,25 +145,8 @@ impl Lexer {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn source(&self) -> SourceFile {
+    pub fn source(&self) -> SourceInstance {
         self.source
-    }
-
-    pub fn set_line(&mut self, line: usize) {
-        self.line = line;
-    }
-
-    pub fn file(&self) -> QuotedData {
-        self.file
-    }
-
-    pub fn set_file(&mut self, file: QuotedData) {
-        debug_assert!(self.at_bol || self.offset == self.bytes.len());
-        self.file = file;
     }
 
     #[inline]
@@ -197,11 +163,7 @@ impl Lexer {
     }
 
     fn advance_edits_while(&mut self, pred: impl Fn(Edit) -> bool) {
-        let edits = self.source.edits();
-        let prev_lines = self
-            .edit_idx
-            .checked_sub(1)
-            .map_or(0, |i| edits[i].line_delta);
+        let edits = self.source.file().edits();
 
         while let Some(&edit) = edits.get(self.edit_idx)
             && pred(edit)
@@ -210,11 +172,6 @@ impl Lexer {
             self.edit_idx += 1;
         }
 
-        let curr_lines = self
-            .edit_idx
-            .checked_sub(1)
-            .map_or(0, |i| edits[i].line_delta);
-        self.line += curr_lines - prev_lines;
         self.next_edit_offset = edits
             .get(self.edit_idx)
             .map_or(usize::MAX, |e| e.logical_offset);
@@ -225,22 +182,16 @@ impl Lexer {
         self.sync_edits();
         self.start_offset = self.offset;
         self.start_phys = self.offset + self.phys_delta;
-        self.start_line = self.line;
     }
 
-    fn token_location(&self) -> Location {
-        Location {
-            src: self.source,
-            offset: self.start_phys,
-            file: self.file,
-            line: self.start_line,
-        }
+    fn token_span(&self, phys_end: usize) -> Span {
+        Span::new(self.source, self.start_phys, phys_end - self.start_phys)
     }
 
     #[inline]
     fn finish_span(&mut self) -> Span {
         if self.offset < self.next_edit_offset {
-            Span::new(self.token_location(), self.offset - self.start_offset)
+            self.token_span(self.offset + self.phys_delta)
         } else {
             self.finish_span_slow()
         }
@@ -257,7 +208,7 @@ impl Lexer {
         let phys_end = if offset == self.start_offset {
             self.start_phys
         } else {
-            let edits = self.source.edits();
+            let edits = self.source.file().edits();
             let last_phys_len = if edits
                 .get(self.edit_idx)
                 .is_some_and(|e| e.logical_offset == offset && e.prev_was_trigraph)
@@ -269,7 +220,7 @@ impl Lexer {
             (offset - 1) + self.phys_delta + last_phys_len
         };
 
-        let span = Span::new(self.token_location(), phys_end - self.start_phys);
+        let span = self.token_span(phys_end);
         self.sync_edits();
         span
     }
@@ -349,15 +300,10 @@ impl Lexer {
         loop {
             if self.at_bol {
                 let Some(&b) = self.bytes.get(self.offset) else {
-                    self.sync_edits();
                     return None;
                 };
                 match b {
-                    b'\n' => {
-                        self.offset += 1;
-                        self.line += 1;
-                    }
-                    b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.offset += 1,
+                    b' ' | b'\t' | b'\r' | 0x0b | 0x0c | b'\n' => self.offset += 1,
                     b'/' => match self.bytes.get(self.offset + 1) {
                         Some(&b'*') => {
                             self.mark_start();
@@ -390,7 +336,6 @@ impl Lexer {
     pub fn skip_line(&mut self) {
         if !self.at_bol {
             self.skip_inactive_line();
-            self.sync_edits();
         }
     }
 
@@ -399,7 +344,6 @@ impl Lexer {
         use PpTokenKind::*;
 
         let Some(&first) = self.bytes.get(self.offset) else {
-            self.sync_edits();
             return None;
         };
 
@@ -536,7 +480,6 @@ impl Lexer {
             match b {
                 b'\n' => {
                     self.offset += 1;
-                    self.line += 1;
                     ws = Whitespace::Newline;
                     self.at_bol = true;
                 }
@@ -574,11 +517,7 @@ impl Lexer {
         while let Some(&b) = self.bytes.get(self.offset) {
             match b {
                 b'\n' => {
-                    // Sync edits belonging to this line before advancing past `\n` so
-                    // `#line` does not lose a splice at the start of the following line.
-                    self.sync_edits();
                     self.offset += 1;
-                    self.line += 1;
                     self.at_bol = true;
                     return None;
                 }
@@ -604,23 +543,16 @@ impl Lexer {
             }
         }
 
-        self.sync_edits();
         None
     }
 
     fn block_comment(&mut self) {
         let open_span = self.finish_span();
 
-        while let Some(rel) = memchr::memchr2(b'*', b'\n', &self.bytes[self.offset..]) {
-            self.offset += rel;
-            if self.bytes[self.offset] == b'\n' {
-                self.offset += 1;
-                self.line += 1;
-            } else if self.bytes.get(self.offset + 1) == Some(&b'/') {
-                self.offset += 2;
+        while let Some(rel) = memchr::memchr(b'*', &self.bytes[self.offset..]) {
+            self.offset += rel + 1;
+            if self.eat(b'/') {
                 return;
-            } else {
-                self.offset += 1;
             }
         }
 
@@ -711,7 +643,6 @@ impl Lexer {
             match b {
                 b'\n' => {
                     self.offset += 1;
-                    self.line += 1;
                     self.at_bol = true;
                     return Some(());
                 }
@@ -740,26 +671,8 @@ impl Lexer {
                 _ => self.offset += 1,
             }
         }
-        self.sync_edits();
         None
     }
-}
-
-fn intern_filename(raw: &[u8]) -> QuotedData {
-    if !raw.iter().any(|&b| matches!(b, b'\\' | b'"' | b'\n')) {
-        return QuotedData::intern(raw);
-    }
-
-    let mut buf = Vec::with_capacity(raw.len() + 4);
-    for &b in raw {
-        match b {
-            b'\\' => buf.extend_from_slice(b"\\\\"),
-            b'"' => buf.extend_from_slice(b"\\\""),
-            b'\n' => buf.extend_from_slice(b"\\n"),
-            _ => buf.push(b),
-        }
-    }
-    QuotedData::intern(&buf)
 }
 
 #[cfg(test)]
@@ -779,30 +692,9 @@ mod tests {
         let (logical, edits) = preprocess_phase12(b"a\\\nb\\\r\nc??/\nd\n");
         assert_eq!(logical.as_deref(), Some(b"abcd\n".as_slice()));
         assert_eq!(edits.len(), 3);
-        assert_eq!(
-            (
-                edits[0].logical_offset,
-                edits[0].phys_delta,
-                edits[0].line_delta
-            ),
-            (1, 2, 1)
-        );
-        assert_eq!(
-            (
-                edits[1].logical_offset,
-                edits[1].phys_delta,
-                edits[1].line_delta
-            ),
-            (2, 5, 2)
-        );
-        assert_eq!(
-            (
-                edits[2].logical_offset,
-                edits[2].phys_delta,
-                edits[2].line_delta
-            ),
-            (3, 9, 3)
-        );
+        assert_eq!((edits[0].logical_offset, edits[0].phys_delta,), (1, 2));
+        assert_eq!((edits[1].logical_offset, edits[1].phys_delta,), (2, 5));
+        assert_eq!((edits[2].logical_offset, edits[2].phys_delta,), (3, 9));
 
         // Adjacent trigraph + splice (`??=\\\n`) merges at logical_offset 1 while keeping prev_was_trigraph.
         let (logical, edits) = preprocess_phase12(b"??=\\\nx\n");
@@ -810,7 +702,6 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].logical_offset, 1);
         assert_eq!(edits[0].phys_delta, 4);
-        assert_eq!(edits[0].line_delta, 1);
         assert!(edits[0].prev_was_trigraph);
 
         // Splice before trigraph (`\\\n??=`) stays two distinct edits (offsets 0 and 1).
@@ -822,18 +713,12 @@ mod tests {
     }
 
     fn lex_all(src: &[u8]) -> Vec<PpToken> {
-        let mut lexer = Lexer::from_bytes(Path::new("test.c"), src.to_vec());
+        let mut lexer = Lexer::from_bytes("test.c", src.to_vec());
         let mut toks = Vec::new();
         while let Some(tok) = lexer.next_token() {
             toks.push(tok);
         }
         toks
-    }
-
-    #[test]
-    fn intern_filename_escaping() {
-        assert_eq!(intern_filename(b"a/b.c").as_bytes(), b"a/b.c");
-        assert_eq!(intern_filename(b"a\\b\"c\nd").as_bytes(), br#"a\\b\"c\nd"#);
     }
 
     #[test]
@@ -845,8 +730,8 @@ mod tests {
         assert_eq!(toks[0].kind, PpTokenKind::Ident(Ident::intern("foo")));
         assert_eq!(
             (
-                toks[0].span.start.offset,
-                toks[0].span.len,
+                toks[0].span.offset(),
+                toks[0].span.len(),
                 toks[0].span.line()
             ),
             (0, 5, 1)

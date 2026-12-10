@@ -594,10 +594,9 @@ fn process(
 mod tests {
     use super::*;
     use crate::Lexer;
-    use std::path::Path;
 
     fn eval(expr: &str, target: TargetOptions) -> bool {
-        let mut lex = Lexer::from_bytes(Path::new("expr.c"), format!("{expr}\n").into_bytes());
+        let mut lex = Lexer::from_bytes("expr.c", format!("{expr}\n").into_bytes());
         let mut toks = Vec::new();
         while let Some(t) = lex.next_token() {
             toks.push(t);

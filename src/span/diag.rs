@@ -77,7 +77,7 @@ pub(super) fn write_diag(
     let mut macro_frames = Vec::new();
     let mut include_frames = Vec::new();
     for exp in span.ancestors() {
-        match *exp.0 {
+        match exp.data() {
             ExpansionData::Macro { name, call_site } => macro_frames.push((name, call_site)),
             ExpansionData::Include { include_site } => include_frames.push(include_site),
             ExpansionData::Paste { .. } | ExpansionData::Stringify { .. } => unreachable!(),
@@ -117,7 +117,7 @@ pub(super) fn write_diag(
     };
 
     if let Some(parent) = span.parent {
-        match *parent.0 {
+        match parent.data() {
             ExpansionData::Paste {
                 lhs,
                 rhs,
@@ -170,17 +170,18 @@ fn write_header(
     message: fmt::Arguments<'_>,
     level: Level,
 ) -> io::Result<()> {
-    let line_starts = span.start.src.line_starts();
-    let (start_idx, _) = physical_line_range(span);
-    let column = span.start.offset - line_starts[start_idx];
+    let line_starts = span.src.file().line_starts();
+    let (start_idx, _) = span.physical_line_range();
+    let column = span.offset() - line_starts[start_idx];
+    let (line, file) = span.line_and_file();
 
     let style = level.style();
 
-    write_filename(out, span.start.file.as_bytes())?;
+    write_filename(out, file.as_bytes())?;
     writeln!(
         out,
         ":{}:{}: {style}{}{style:#}: {message}",
-        span.start.line,
+        line,
         column + 1,
         level.desc(),
     )
@@ -221,7 +222,7 @@ fn project_to_frame(mut sec: Span, target: Span) -> Option<Span> {
     while sec.parent.map(Expansion::frame) != target_frame {
         sec = sec.parent?.parent_site();
     }
-    (sec.start.src == target.start.src).then_some(sec)
+    (sec.src == target.src).then_some(sec)
 }
 
 fn write_single(
@@ -232,20 +233,19 @@ fn write_single(
     level: Level,
     max_width: usize,
 ) -> io::Result<()> {
-    let file_bytes = span.start.src.bytes();
-    let line_starts = span.start.src.line_starts();
+    let file = span.src.file();
+    let file_bytes = file.bytes();
+    let line_starts = file.line_starts();
 
-    let span_start = span.start.offset;
-    let span_end = span_start + span.len;
-
-    let (start_idx, end_idx) = physical_line_range(span);
+    let (start_idx, end_idx) = span.physical_line_range();
+    let (start_line, _) = span.line_and_file();
 
     let projected: Vec<Span> = secondary
         .iter()
         .filter_map(|&s| project_to_frame(s, span))
         .collect();
 
-    let width = (span.start.line + (end_idx - start_idx))
+    let width = (start_line + (end_idx - start_idx))
         .checked_ilog10()
         .unwrap_or(0) as usize
         + 1;
@@ -268,20 +268,19 @@ fn write_single(
             a..b
         };
 
-        let primary = clamp_range(span_start, span_end);
+        let primary = clamp_range(span.offset(), span.end());
         let sec_ranges: Vec<_> = projected
             .iter()
             .filter_map(|s| {
-                let s_start = s.start.offset;
-                let s_end = s_start + s.len;
-                (s_end > line_start && s_start < line_end).then(|| clamp_range(s_start, s_end))
+                (s.end() > line_start && s.offset() < line_end)
+                    .then(|| clamp_range(s.offset(), s.end()))
             })
             .collect();
 
         let win = format_windowed_line(line_bytes, primary, &sec_ranges, gutter_width, max_width);
         let left = if win.left_dots { "..." } else { "" };
         let right = if win.right_dots { "..." } else { "" };
-        let line = span.start.line + (idx - start_idx);
+        let line = start_line + (idx - start_idx);
 
         write!(out, "{line:>width$} | {left}")?;
         write_styled_source(out, &win.chars, &win.char_marks, style)?;
@@ -301,7 +300,7 @@ fn collect_paste_operands(span: Span, frame: Expansion, out: &mut Vec<Span>) {
             lhs,
             rhs,
             macro_frame,
-        } = *exp.0
+        } = exp.data()
         && macro_frame == frame
     {
         collect_paste_operands(lhs, frame, out);
@@ -311,25 +310,12 @@ fn collect_paste_operands(span: Span, frame: Expansion, out: &mut Vec<Span>) {
     }
 }
 
-fn physical_line_range(span: Span) -> (usize, usize) {
-    let line_starts = span.start.src.line_starts();
-    let last_line = line_starts.len() - 2;
-    let start = (line_starts.partition_point(|&s| s <= span.start.offset) - 1).min(last_line);
-    let end = if span.len == 0 {
-        start
-    } else {
-        let span_end = span.start.offset + span.len;
-        (line_starts.partition_point(|&s| s < span_end) - 1).min(last_line)
-    };
-    (start, end)
-}
-
 fn lines_cover(outer: Span, inner: Span) -> bool {
-    if outer.start.src != inner.start.src {
+    if outer.src != inner.src {
         return false;
     }
-    let (o_start, o_end) = physical_line_range(outer);
-    let (i_start, i_end) = physical_line_range(inner);
+    let (o_start, o_end) = outer.physical_line_range();
+    let (i_start, i_end) = inner.physical_line_range();
     i_start >= o_start && i_end <= o_end
 }
 
@@ -443,12 +429,10 @@ fn format_windowed_line(
     // Zero-length or EOL primary span still gets a single `^`.
     if !col_marks.contains(&Mark::Primary) {
         let pos = left_pad + span_start.saturating_sub(win_col_start);
-        if pos < col_marks.len() {
-            col_marks[pos] = Mark::Primary;
-        } else {
+        if pos >= col_marks.len() {
             col_marks.resize(pos + 1, Mark::None);
-            col_marks[pos] = Mark::Primary;
         }
+        col_marks[pos] = Mark::Primary;
     }
 
     // Trim trailing unmarked columns.
@@ -535,8 +519,7 @@ static TERMINAL_WIDTH: LazyLock<usize> = LazyLock::new(|| {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Location, QuotedData, SourceFile};
-    use std::path::Path;
+    use crate::SourceInstance;
 
     fn render_underline(marks: &[Mark]) -> String {
         let mut out = Vec::new();
@@ -578,39 +561,13 @@ mod tests {
 
     #[test]
     fn lines_cover_ignores_logical_line_collisions() {
-        let src = SourceFile::from_bytes(Box::from(Path::new("t.c")), b"aaa\nbbb\n".to_vec());
-        let file = QuotedData::intern(b"t.c");
+        let src = SourceInstance::from_bytes("t.c", b"aaa\nbbb\n".to_vec());
+        let span = Span::new(src, 1, 1);
         // Different physical lines, same logical line (e.g. after `#line 1`).
-        let line1 = Span::new(
-            Location {
-                src,
-                offset: 0,
-                file,
-                line: 1,
-            },
-            3,
-        );
-        let line2 = Span::new(
-            Location {
-                src,
-                offset: 4,
-                file,
-                line: 1,
-            },
-            3,
-        );
+        span.push_line_override(1, None);
+        let line1 = Span::new(src, 0, 3);
+        let line2 = Span::new(src, 4, 3);
         assert!(!lines_cover(line1, line2));
-        assert!(lines_cover(
-            line1,
-            Span::new(
-                Location {
-                    src,
-                    offset: 1,
-                    file,
-                    line: 1
-                },
-                1
-            )
-        ));
+        assert!(lines_cover(line1, Span::new(src, 1, 1)));
     }
 }

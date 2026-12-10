@@ -349,7 +349,7 @@ impl Preprocessor {
         }
 
         let lexer = self.resolve_include(kind, &name, include_site);
-        if !self.pragma_once.contains(&lexer.source()) {
+        if !self.pragma_once.contains(&lexer.source().file()) {
             self.source.inner_mut().push(lexer, include_site);
         }
     }
@@ -367,7 +367,8 @@ impl Preprocessor {
 
         // For `#include "..."`, check the parent directory of the current file first
         if kind == HeaderKind::Quoted {
-            let parent = self.source.inner().current().path().parent().unwrap();
+            let path = self.source.inner().current().source().path();
+            let parent = path.parent().unwrap();
 
             if let Some(lexer) = try_open_header(&join_dir(parent, rel), include_site) {
                 return lexer;
@@ -444,10 +445,7 @@ impl Preprocessor {
             }
         };
 
-        self.source.inner_mut().current_mut().set_line(line);
-        if let Some(file) = file {
-            self.source.inner_mut().current_mut().set_file(file);
-        }
+        dir_span.push_line_override(line, file);
     }
 
     fn handle_pragma(&mut self, _dir_span: Span) {
@@ -459,7 +457,7 @@ impl Preprocessor {
                 emit_warn!(tok.span, "`#pragma once` in main file");
             }
             self.pragma_once
-                .insert(self.source.inner().current().source());
+                .insert(self.source.inner().current().source().file());
             self.warn_trailing_tokens("pragma once");
             return;
         }
@@ -549,7 +547,7 @@ mod tests {
 
     fn pp(src: &str) -> String {
         let mut pp = Preprocessor::new(
-            Lexer::from_bytes(Path::new("test.c"), src.as_bytes().to_vec()),
+            Lexer::from_bytes("test.c", src.as_bytes().to_vec()),
             &[],
             TargetOptions::X86_64_LINUX,
         );

@@ -7,13 +7,11 @@ use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write as _};
 use std::iter::FusedIterator;
-use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
-use std::process;
-use std::{fs, iter, ptr};
+use std::path::Path;
+use std::{debug_assert_matches, fs, iter, process, ptr};
 
-use hashbrown::HashMap;
+use hashbrown::HashSet;
 
 use crate::{Ident, QuotedData, lexer};
 use diag::Level;
@@ -24,21 +22,12 @@ pub(crate) struct Edit {
     pub(crate) logical_offset: usize,
     /// Cumulative `phys_offset - logical_offset` for logical offsets `>= logical_offset`.
     pub(crate) phys_delta: usize,
-    /// Cumulative spliced newlines for logical offsets `>= logical_offset`.
-    pub(crate) line_delta: usize,
     /// True if the logical byte at `logical_offset - 1` came from a 3-byte trigraph.
     pub(crate) prev_was_trigraph: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Location {
-    pub src: SourceFile,
-    pub offset: usize,
-    pub file: QuotedData,
-    pub line: usize,
-}
-
 struct SourceFileData {
+    /// Canonical path for disk files; given path for `from_bytes`.
     path: Box<Path>,
     raw: Box<[u8]>,
     /// `None` when `raw` contains no trigraphs or line splices (`logical == raw`).
@@ -47,48 +36,12 @@ struct SourceFileData {
     line_starts: OnceCell<Box<[usize]>>,
 }
 
+/// Immutable, cached file contents shared across `#include`s.
 #[derive(Clone, Copy)]
-pub struct SourceFile(&'static SourceFileData, PhantomData<*const ()>);
-
-thread_local! {
-    static FILE_CACHE: RefCell<HashMap<PathBuf, SourceFile>> = RefCell::default();
-}
+pub struct SourceFile(&'static SourceFileData);
 
 impl SourceFile {
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref().canonicalize()?;
-
-        FILE_CACHE.with_borrow_mut(|cache| {
-            if let Some(&file) = cache.get(&path) {
-                return Ok(file);
-            }
-
-            let src = fs::read(&path)?;
-            let file = Self::from_bytes(path.clone().into_boxed_path(), src);
-            cache.insert(path, file);
-            Ok(file)
-        })
-    }
-
-    pub(crate) fn from_bytes(path: Box<Path>, mut bytes: Vec<u8>) -> Self {
-        if !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
-        }
-
-        let (logical, edits) = lexer::preprocess_phase12(&bytes);
-
-        let data = Box::leak(Box::new(SourceFileData {
-            path,
-            raw: bytes.into_boxed_slice(),
-            logical,
-            edits,
-            line_starts: OnceCell::new(),
-        }));
-
-        Self(data, PhantomData)
-    }
-
-    pub fn path(self) -> &'static Path {
+    pub fn canonical_path(self) -> &'static Path {
         &self.0.path
     }
 
@@ -104,18 +57,34 @@ impl SourceFile {
         &self.0.edits
     }
 
-    pub fn line_starts(self) -> &'static [usize] {
+    fn line_starts(self) -> &'static [usize] {
         self.0.line_starts.get_or_init(|| {
             iter::once(0)
                 .chain(memchr::memchr_iter(b'\n', &self.0.raw).map(|i| i + 1))
                 .collect()
         })
     }
+
+    fn line_index(self, offset: usize) -> usize {
+        let starts = self.line_starts();
+        let last_line = starts.len() - 2;
+        (starts.partition_point(|&s| s <= offset) - 1).min(last_line)
+    }
+
+    fn phys_line(self, offset: usize) -> usize {
+        self.line_index(offset) + 1
+    }
+}
+
+impl Borrow<Path> for SourceFile {
+    fn borrow(&self) -> &Path {
+        &self.0.path
+    }
 }
 
 impl PartialEq for SourceFile {
     fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self.0, other.0)
+        self.0.path == other.0.path
     }
 }
 
@@ -123,14 +92,154 @@ impl Eq for SourceFile {}
 
 impl Hash for SourceFile {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        ptr::hash(self.0, state);
+        self.0.path.hash(state);
     }
 }
 
 impl Debug for SourceFile {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("SourceFile").field(&self.path()).finish()
+        f.debug_tuple("SourceFile").field(&self.0.path).finish()
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineOverride {
+    offset: usize,
+    phys_line: usize,
+    logical_line: usize,
+    file: QuotedData,
+}
+
+struct SourceInstanceData {
+    file: SourceFile,
+    path: Box<Path>,
+    default_file: QuotedData,
+    line_overrides: RefCell<Vec<LineOverride>>,
+}
+
+/// Handle to a single open/`#include` of a source file.
+#[derive(Clone, Copy)]
+pub struct SourceInstance(&'static SourceInstanceData);
+
+thread_local! {
+    static FILE_CACHE: RefCell<HashSet<SourceFile>> = RefCell::default();
+    static ERRORS: Cell<usize> = Cell::default();
+    static WARNINGS: Cell<usize> = Cell::default();
+}
+
+impl SourceInstance {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let spelled = path.as_ref();
+        let canon = spelled.canonicalize()?;
+
+        let file = FILE_CACHE.with_borrow_mut(|cache| -> io::Result<SourceFile> {
+            if let Some(&file) = cache.get(canon.as_path()) {
+                return Ok(file);
+            }
+
+            let src = fs::read(&canon)?;
+            let file = alloc_file(canon.into_boxed_path(), src);
+            cache.insert(file);
+            Ok(file)
+        })?;
+
+        Ok(Self::alloc(file, Box::from(spelled)))
+    }
+
+    pub fn from_bytes(path: impl AsRef<Path>, bytes: Vec<u8>) -> Self {
+        let path = path.as_ref();
+        let file = alloc_file(Box::from(path), bytes);
+        Self::alloc(file, Box::from(path))
+    }
+
+    fn alloc(file: SourceFile, path: Box<Path>) -> Self {
+        let default_file = intern_filename(path.as_os_str().as_encoded_bytes());
+        Self(Box::leak(Box::new(SourceInstanceData {
+            file,
+            path,
+            default_file,
+            line_overrides: RefCell::new(Vec::new()),
+        })))
+    }
+
+    pub fn file(self) -> SourceFile {
+        self.0.file
+    }
+
+    pub fn path(self) -> &'static Path {
+        &self.0.path
+    }
+
+    fn line_and_file(self, offset: usize) -> (usize, QuotedData) {
+        let phys_line = self.0.file.phys_line(offset);
+        let overrides = self.0.line_overrides.borrow();
+        let idx = overrides.partition_point(|ov| ov.offset <= offset);
+        if idx == 0 {
+            (phys_line, self.0.default_file)
+        } else {
+            let ov = overrides[idx - 1];
+            let line = ov.logical_line + (phys_line - ov.phys_line);
+            (line, ov.file)
+        }
+    }
+}
+
+impl PartialEq for SourceInstance {
+    fn eq(&self, other: &Self) -> bool {
+        ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for SourceInstance {}
+
+impl Hash for SourceInstance {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        ptr::hash(self.0, state);
+    }
+}
+
+impl Debug for SourceInstance {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SourceInstance").field(&self.0.path).finish()
+    }
+}
+
+fn alloc_file(path: Box<Path>, mut bytes: Vec<u8>) -> SourceFile {
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+
+    assert!(
+        u32::try_from(bytes.len()).is_ok(),
+        "source file exceeds 4GiB limit"
+    );
+
+    let (logical, edits) = lexer::preprocess_phase12(&bytes);
+
+    SourceFile(Box::leak(Box::new(SourceFileData {
+        path,
+        raw: bytes.into_boxed_slice(),
+        logical,
+        edits,
+        line_starts: OnceCell::new(),
+    })))
+}
+
+fn intern_filename(raw: &[u8]) -> QuotedData {
+    if !raw.iter().any(|&b| matches!(b, b'\\' | b'"' | b'\n')) {
+        return QuotedData::intern(raw);
+    }
+
+    let mut buf = Vec::with_capacity(raw.len() + 4);
+    for &b in raw {
+        match b {
+            b'\\' => buf.extend_from_slice(b"\\\\"),
+            b'"' => buf.extend_from_slice(b"\\\""),
+            b'\n' => buf.extend_from_slice(b"\\n"),
+            _ => buf.push(b),
+        }
+    }
+    QuotedData::intern(&buf)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -161,6 +270,10 @@ impl Expansion {
         Self(Box::leak(Box::new(data)))
     }
 
+    fn data(self) -> ExpansionData {
+        *self.0
+    }
+
     /// Strips token-synthesis wrappers (`Paste`, `Stringify`) to the enclosing
     /// lexical frame (`Macro` or `Include`).
     fn frame(self) -> Self {
@@ -182,6 +295,20 @@ impl Expansion {
     }
 }
 
+impl PartialEq for Expansion {
+    fn eq(&self, other: &Self) -> bool {
+        ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Expansion {}
+
+impl Hash for Expansion {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        ptr::hash(self.0, state);
+    }
+}
+
 fn frame_depth(mut parent: Option<Expansion>) -> usize {
     let mut depth = 0;
     while let Some(exp) = parent {
@@ -191,28 +318,54 @@ fn frame_depth(mut parent: Option<Expansion>) -> usize {
     depth
 }
 
-impl PartialEq for Expansion {
-    fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self.0, other.0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Span {
+    src: SourceInstance,
+    parent: Option<Expansion>,
+    offset: u32,
+    len: u32,
+}
+
+#[inline]
+fn to_u32(n: usize) -> u32 {
+    debug_assert!(n <= u32::MAX as usize);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "file length is bounded by u32::MAX"
+    )]
+    {
+        n as u32
     }
 }
 
-impl Eq for Expansion {}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Span {
-    pub start: Location,
-    pub len: usize,
-    pub parent: Option<Expansion>,
-}
-
 impl Span {
-    pub fn new(start: Location, len: usize) -> Self {
+    pub fn new(src: SourceInstance, offset: usize, len: usize) -> Self {
         Self {
-            start,
-            len,
+            src,
             parent: None,
+            offset: to_u32(offset),
+            len: to_u32(len),
         }
+    }
+
+    #[inline]
+    pub fn offset(self) -> usize {
+        self.offset as usize
+    }
+
+    #[inline]
+    pub fn len(self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn end(self) -> usize {
+        self.offset() + self.len()
     }
 
     /// Allocates a shared expansion frame for all tokens produced by a macro invocation.
@@ -230,7 +383,7 @@ impl Span {
 
     /// Attaches a `##` paste synthesis frame to this span.
     pub fn enter_paste(self, lhs: Self, rhs: Self, macro_frame: Expansion) -> Self {
-        debug_assert!(matches!(*macro_frame.0, ExpansionData::Macro { .. }));
+        debug_assert_matches!(macro_frame.data(), ExpansionData::Macro { .. });
         self.with_parent(Expansion::alloc(ExpansionData::Paste {
             lhs,
             rhs,
@@ -240,7 +393,7 @@ impl Span {
 
     /// Attaches a `#` stringify synthesis frame to this span.
     pub fn enter_stringify(self, arg: Option<Self>, macro_frame: Expansion) -> Self {
-        debug_assert!(matches!(*macro_frame.0, ExpansionData::Macro { .. }));
+        debug_assert_matches!(macro_frame.data(), ExpansionData::Macro { .. });
         self.with_parent(Expansion::alloc(ExpansionData::Stringify {
             arg,
             macro_frame,
@@ -262,7 +415,7 @@ impl Span {
     /// Outermost call-site span (needed for `__LINE__` and `__FILE__` inside macros).
     pub fn root(mut self) -> Self {
         while let Some(exp) = self.parent {
-            match *exp.0 {
+            match exp.data() {
                 ExpansionData::Include { .. } => break,
                 _ => self = exp.parent_site(),
             }
@@ -271,11 +424,48 @@ impl Span {
     }
 
     pub fn line(self) -> usize {
-        self.start.line
+        self.line_and_file().0
     }
 
     pub fn file(self) -> QuotedData {
-        self.start.file
+        self.line_and_file().1
+    }
+
+    fn line_and_file(self) -> (usize, QuotedData) {
+        self.src.line_and_file(self.offset())
+    }
+
+    fn physical_line_range(self) -> (usize, usize) {
+        let file = self.src.file();
+        let starts = file.line_starts();
+        let last_line = starts.len() - 2;
+        let start = file.line_index(self.offset());
+        let end = if self.is_empty() {
+            start
+        } else {
+            (starts.partition_point(|&s| s < self.end()) - 1).min(last_line)
+        };
+        (start, end)
+    }
+
+    /// Records a `#line` directive taking effect on the physical line after `self`.
+    pub(crate) fn push_line_override(self, logical_line: usize, file: Option<QuotedData>) {
+        let (_, end_idx) = self.physical_line_range();
+        let offset = self.src.file().line_starts()[end_idx + 1];
+        let phys_line = end_idx + 2;
+
+        let mut overrides = self.src.0.line_overrides.borrow_mut();
+        let file = file.unwrap_or_else(|| {
+            overrides
+                .last()
+                .map_or(self.src.0.default_file, |ov| ov.file)
+        });
+        overrides.push(LineOverride {
+            offset,
+            phys_line,
+            logical_line,
+            file,
+        });
     }
 
     pub fn merge(mut self, mut other: Self) -> Self {
@@ -297,18 +487,13 @@ impl Span {
             }
         }
 
-        if self.start.src != other.start.src {
+        if self.src != other.src {
             return self;
         }
 
-        let start = if other.start.offset < self.start.offset {
-            other.start
-        } else {
-            self.start
-        };
-        let end = (self.start.offset + self.len).max(other.start.offset + other.len);
+        let start = self.offset.min(other.offset);
+        let end = (self.offset + self.len).max(other.offset + other.len);
 
-        // Preserve `Paste`/`Stringify` on `s.merge(s)`, otherwise collapse to the shared frame.
         let parent = if self.parent == other.parent {
             self.parent
         } else {
@@ -316,9 +501,10 @@ impl Span {
         };
 
         Self {
-            start,
-            len: end - start.offset,
+            src: self.src,
             parent,
+            offset: start,
+            len: end - start,
         }
     }
 
@@ -449,11 +635,6 @@ fn record(span: Span, secondary: &[Span], level: Level, message: fmt::Arguments<
     let _ = io::stderr().lock().write_all(&buf);
 }
 
-thread_local! {
-    static ERRORS: Cell<usize> = const { Cell::new(0) };
-    static WARNINGS: Cell<usize> = const { Cell::new(0) };
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Spanned<T> {
     pub node: T,
@@ -547,39 +728,42 @@ impl<T: Hash> Hash for Spanned<T> {
 mod tests {
     use super::*;
 
-    fn mk_span(src: SourceFile, offset: usize, len: usize, line: usize) -> Span {
-        Span::new(
-            Location {
-                src,
-                offset,
-                file: QuotedData::intern(b"t.c"),
-                line,
-            },
-            len,
-        )
+    #[test]
+    fn span_size() {
+        assert_eq!(size_of::<Span>(), 2 * size_of::<usize>() + 8);
+    }
+
+    #[test]
+    fn intern_filename_escaping() {
+        assert_eq!(intern_filename(b"a/b.c").as_bytes(), b"a/b.c");
+        assert_eq!(intern_filename(b"a\\b\"c\nd").as_bytes(), br#"a\\b\"c\nd"#);
+    }
+
+    fn mk_span(src: SourceInstance, offset: usize, len: usize) -> Span {
+        Span::new(src, offset, len)
     }
 
     #[test]
     fn merge_and_root_across_frames() {
-        let src = SourceFile::from_bytes(Box::from(Path::new("t.c")), b"abcdef\n".to_vec());
-        let call = mk_span(src, 0, 2, 1);
-        let inc = mk_span(src, 4, 2, 1).enter_include();
-        let in_inc = mk_span(src, 0, 1, 1).with_parent(inc);
+        let src = SourceInstance::from_bytes("t.c", b"abcdef\n".to_vec());
+        let call = mk_span(src, 0, 2);
+        let inc = mk_span(src, 4, 2).enter_include();
+        let in_inc = mk_span(src, 0, 1).with_parent(inc);
         let mac = in_inc.enter_macro(Ident::intern("M"));
-        let a = mk_span(src, 1, 1, 1).with_parent(mac);
-        let b = mk_span(src, 3, 2, 1).with_parent(mac);
+        let a = mk_span(src, 1, 1).with_parent(mac);
+        let b = mk_span(src, 3, 2).with_parent(mac);
 
         // `root()` unwinds macros but stops at `#include`.
-        assert_eq!(a.root().start.offset, in_inc.start.offset);
+        assert_eq!(a.root().offset(), in_inc.offset());
         assert_eq!(a.root().parent, Some(inc));
 
         // Same-frame merge spans [1..5); cross-frame merge walks to common ancestor.
         let m = a.merge(b);
-        assert_eq!((m.start.offset, m.len), (1, 4));
-        assert_eq!(call.merge(a).start.offset, 0);
+        assert_eq!((m.offset(), m.len()), (1, 4));
+        assert_eq!(call.merge(a).offset(), 0);
 
         // Self-merge preserves `Paste`, distinct-span merge collapses to `mac`.
-        let pasted = mk_span(src, 1, 1, 1).enter_paste(a, b, mac);
+        let pasted = mk_span(src, 1, 1).enter_paste(a, b, mac);
         assert_eq!(pasted.merge(pasted).parent, pasted.parent);
         assert_eq!(pasted.merge(b).parent, Some(mac));
     }

@@ -11,7 +11,7 @@ mod token;
 
 pub use int::*;
 pub use intern::*;
-pub use lexer::Lexer;
+pub use lexer::*;
 pub use preprocessor::*;
 pub use span::*;
 pub use target::*;
@@ -40,7 +40,7 @@ const _: () = {
         PpNumber,
         QuotedData,
         SourceFile,
-        Location,
+        SourceInstance,
         Expansion,
         Span,
         PpToken,
