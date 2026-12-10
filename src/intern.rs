@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 
 use crate::FastIndexSet;
 
@@ -20,26 +21,28 @@ impl Interner {
         }
     }
 
-    fn intern_str(set: &mut FastIndexSet<&'static str>, s: &str) -> usize {
-        if let Some(idx) = set.get_index_of(s) {
-            return idx;
-        }
-        let leaked = Box::leak(s.to_string().into_boxed_str());
-        let (idx, _) = set.insert_full(leaked);
-        idx
+    fn to_id(idx: usize) -> NonZeroU32 {
+        let raw = u32::try_from(idx + 1).expect("interner overflow");
+        NonZeroU32::new(raw).unwrap()
     }
 
-    fn intern_bytes(set: &mut FastIndexSet<&'static [u8]>, bytes: &[u8]) -> usize {
-        if let Some(idx) = set.get_index_of(bytes) {
-            return idx;
-        }
-        let leaked = Box::leak(bytes.to_vec().into_boxed_slice());
-        let (idx, _) = set.insert_full(leaked);
-        idx
+    fn intern_ref<T: ?Sized + Hash + Eq>(set: &mut FastIndexSet<&'static T>, s: &T) -> NonZeroU32
+    where
+        Box<T>: for<'a> From<&'a T>,
+    {
+        let idx = set.get_index_of(s).unwrap_or_else(|| {
+            let leaked = Box::leak(Box::from(s));
+            set.insert_full(leaked).0
+        });
+        Self::to_id(idx)
     }
 
-    fn intern<T: Hash + Eq>(set: &mut FastIndexSet<T>, s: T) -> usize {
-        set.insert_full(s).0
+    fn intern<T: Hash + Eq>(set: &mut FastIndexSet<T>, s: T) -> NonZeroU32 {
+        Self::to_id(set.insert_full(s).0)
+    }
+
+    fn get<T: Copy>(set: &FastIndexSet<T>, idx: NonZeroU32) -> T {
+        set[(idx.get() - 1) as usize]
     }
 }
 
@@ -48,11 +51,11 @@ thread_local! {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Ident(usize, PhantomData<*const ()>);
+pub struct Ident(NonZeroU32, PhantomData<*const ()>);
 
 impl Ident {
     pub fn intern(s: &str) -> Self {
-        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_str(&mut i.idents, s));
+        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_ref(&mut i.idents, s));
         Self(idx, PhantomData)
     }
 
@@ -62,12 +65,12 @@ impl Ident {
     }
 
     pub fn as_str(self) -> &'static str {
-        INTERNER.with_borrow(|i| i.idents[self.0])
+        INTERNER.with_borrow(|i| Interner::get(&i.idents, self.0))
     }
 
     pub fn is_keyword(self) -> bool {
         // all 32 keywords are interned as the first entries in the interner
-        matches!(self.0, 0..32)
+        self.0.get() <= 32
     }
 }
 
@@ -84,11 +87,11 @@ impl Display for Ident {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PpNumber(usize, PhantomData<*const ()>);
+pub struct PpNumber(NonZeroU32, PhantomData<*const ()>);
 
 impl PpNumber {
     pub fn intern(s: &str) -> Self {
-        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_str(&mut i.numbers, s));
+        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_ref(&mut i.numbers, s));
         Self(idx, PhantomData)
     }
 
@@ -98,7 +101,7 @@ impl PpNumber {
     }
 
     pub fn as_str(self) -> &'static str {
-        INTERNER.with_borrow(|i| i.numbers[self.0])
+        INTERNER.with_borrow(|i| Interner::get(&i.numbers, self.0))
     }
 }
 
@@ -115,11 +118,11 @@ impl Display for PpNumber {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct QuotedData(usize, PhantomData<*const ()>);
+pub struct QuotedData(NonZeroU32, PhantomData<*const ()>);
 
 impl QuotedData {
     pub fn intern(bytes: &[u8]) -> Self {
-        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_bytes(&mut i.quoted, bytes));
+        let idx = INTERNER.with_borrow_mut(|i| Interner::intern_ref(&mut i.quoted, bytes));
         Self(idx, PhantomData)
     }
 
@@ -129,7 +132,7 @@ impl QuotedData {
     }
 
     pub fn as_bytes(self) -> &'static [u8] {
-        INTERNER.with_borrow(|i| i.quoted[self.0])
+        INTERNER.with_borrow(|i| Interner::get(&i.quoted, self.0))
     }
 }
 
@@ -144,19 +147,19 @@ macro_rules! preintern {
         const $const_name: &[$wrapped] = &[$($str,)*];
 
         impl $ty {
-            preintern!(@consts 0usize, $($name),*);
+            preintern!(@consts 1u32, $($name),*);
         }
     )*};
     (@consts $idx:expr,) => {};
     (@consts $idx:expr, $head:ident $(, $tail:ident)*) => {
-        pub const $head: Self = Self($idx, PhantomData);
+        pub const $head: Self = Self(NonZeroU32::new($idx).unwrap(), PhantomData);
         preintern!(@consts $idx + 1, $($tail),*);
     };
 }
 
 preintern! {
     PREINTERNED_IDENTS = Ident(&str) {
-        // --- C89 Keywords (indices 0..32) ---
+        // --- C89 Keywords (indices 1..=32) ---
         AUTO     => "auto",
         BREAK    => "break",
         CASE     => "case",
