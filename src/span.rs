@@ -597,6 +597,22 @@ pub fn abort_if_errors() {
     }
 }
 
+/// Runs `f` and exits if it emitted any new errors (ignoring earlier unrelated errors).
+pub fn abort_on_error<T>(f: impl FnOnce() -> T) -> T {
+    let before = ERRORS.get();
+    let res = f();
+    if ERRORS.get() > before {
+        exit();
+    }
+    res
+}
+
+pub fn check_errors<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let before = ERRORS.get();
+    let res = f();
+    (res, ERRORS.get() > before)
+}
+
 /// Call at the end of `main` after output is flushed to print any remaining warnings.
 pub fn finish() {
     if ERRORS.get() > 0 {

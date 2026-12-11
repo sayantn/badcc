@@ -280,16 +280,15 @@ impl Preprocessor {
 
     fn eval_if_line(&mut self, dir_span: Span) -> bool {
         let mut expr_tokens = Vec::new();
+        crate::abort_on_error(|| {
+            self.ctx.expand_if_tokens(
+                &mut TokenSource::new(self.source.inner_mut().in_line()),
+                &mut expr_tokens,
+            );
+        });
 
-        self.ctx.expand_if_tokens(
-            &mut TokenSource::new(self.source.inner_mut().in_line()),
-            &mut expr_tokens,
-        );
-
-        consts::parse(expr_tokens, dir_span, self.target).unwrap_or_else(|| {
-            crate::abort_if_errors();
-            unreachable!()
-        })
+        crate::abort_on_error(|| consts::parse(expr_tokens, dir_span, self.target))
+            .expect("consts::parse emits an error whenever it returns None")
     }
 
     fn skip_inactive_branch(&mut self) {
@@ -361,10 +360,12 @@ impl Preprocessor {
                 (kind, name.into(), span)
             } else {
                 let mut tokens = Vec::new();
-                self.ctx.expand_tokens(
-                    &mut TokenSource::new(self.source.inner_mut().in_line()),
-                    &mut tokens,
-                );
+                crate::abort_on_error(|| {
+                    self.ctx.expand_tokens(
+                        &mut TokenSource::new(self.source.inner_mut().in_line()),
+                        &mut tokens,
+                    )
+                });
                 parse_expanded_include(&tokens, dir_span)
             };
 
@@ -452,10 +453,16 @@ impl Preprocessor {
 
     fn handle_line(&mut self, dir_span: Span) {
         let mut tokens = Vec::new();
-        self.ctx.expand_tokens(
-            &mut TokenSource::new(self.source.inner_mut().in_line()),
-            &mut tokens,
-        );
+        let ((), errored) = crate::check_errors(|| {
+            self.ctx.expand_tokens(
+                &mut TokenSource::new(self.source.inner_mut().in_line()),
+                &mut tokens,
+            )
+        });
+
+        if errored {
+            return;
+        }
 
         let [line_tok, rest @ ..] = tokens.as_slice() else {
             emit_err!(dir_span, "unexpected end of line after `#line`");
@@ -509,21 +516,13 @@ impl Preprocessor {
             return;
         };
         if tok.kind == PpTokenKind::Ident(Ident::ONCE) {
-            debug!(
-                "#pragma once `{}`",
-                self.source
-                    .inner()
-                    .current()
-                    .source()
-                    .file()
-                    .canonical_path()
-                    .display(),
-            );
+            let source_file = self.source.inner().current().source().file();
+
+            debug!("#pragma once `{}`", source_file.canonical_path().display(),);
             if self.source.inner().depth() == 0 {
                 emit_warn!(tok.span, "`#pragma once` in main file");
             }
-            self.pragma_once
-                .insert(self.source.inner().current().source().file());
+            self.pragma_once.insert(source_file);
             self.warn_trailing_tokens("pragma once");
         }
     }

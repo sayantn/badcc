@@ -34,8 +34,8 @@ impl Macro {
         };
 
         if next_token.kind == Punct(LParen) && !next_token.whitespace.is_space() {
-            let params = parse_macro_params(stream, next_token.span);
-            let body = parse_macro_body(stream, Some(&params));
+            let params = crate::abort_on_error(|| parse_macro_params(stream, next_token.span));
+            let body = crate::abort_on_error(|| parse_macro_body(stream, Some(&params)));
 
             return Self {
                 params: Some(params),
@@ -524,7 +524,7 @@ fn parse_macro_params(
         };
 
         if let Some(&prev) = params.iter().find(|p| p.node == param) {
-            emit_fatal!(
+            emit_err!(
                 token.span,
                 [prev.span],
                 "duplicate macro parameter `{param}`"
@@ -574,19 +574,28 @@ fn parse_macro_body(
                         next.whitespace,
                     ));
                 }
-                Some(next) => emit_fatal!(
-                    token.span,
-                    [next.span],
-                    "`#` is not followed by a macro parameter"
-                ),
-                None => emit_fatal!(token.span, "`#` is not followed by a macro parameter"),
+                Some(next) => {
+                    emit_err!(
+                        token.span,
+                        [next.span],
+                        "`#` is not followed by a macro parameter"
+                    );
+                    body.push(MacroToken::Token(next));
+                }
+                None => {
+                    emit_err!(token.span, "`#` is not followed by a macro parameter");
+                    body.push(MacroToken::Token(token));
+                }
             },
             DoublePound => match body.last_mut() {
-                None => emit_fatal!(
-                    token.span,
-                    "`##` cannot appear at either end of a macro expansion"
-                ),
-                Some(MacroToken::Paste(_, _)) => {}
+                None => {
+                    emit_err!(
+                        token.span,
+                        "`##` cannot appear at either end of a macro expansion"
+                    );
+                    body.push(MacroToken::Token(token));
+                }
+                Some(MacroToken::Paste(_, span)) => *span = span.merge(token.span),
                 Some(last) => {
                     if let MacroToken::Param(arg) = *last {
                         *last = MacroToken::RawParam(arg);
