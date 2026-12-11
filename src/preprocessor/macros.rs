@@ -528,7 +528,7 @@ fn parse_macro_params(
                 token.span,
                 [prev.span],
                 "duplicate macro parameter `{param}`"
-            )
+            );
         }
         params.push(Spanned::new(param, token.span));
 
@@ -809,7 +809,7 @@ fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
         }
         (Number(lhs), Punct(rhs @ (Plus | Minus))) => {
             let lhs = lhs.as_str();
-            if !lhs.ends_with(['e', 'E']) {
+            if !lhs.ends_with(['e', 'E', 'p', 'P']) {
                 return None;
             }
             Number(with_concat(lhs, rhs.as_str(), PpNumber::intern))

@@ -226,7 +226,7 @@ fn parse_expr(
             lhs = match (lhs, then_val, else_val) {
                 (Value::Int(c), Value::Int(t), Value::Int(e)) => {
                     let signed = t.is_signed() && e.is_signed();
-                    let val = (if !c.is_zero() { t.node } else { e.node }).cast(size, signed);
+                    let val = (if c.is_zero() { e.node } else { t.node }).cast(size, signed);
                     Value::new(val, c.span.merge(e.span))
                 }
                 _ => Value::Poison,

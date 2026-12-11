@@ -364,7 +364,7 @@ impl Preprocessor {
                     self.ctx.expand_tokens(
                         &mut TokenSource::new(self.source.inner_mut().in_line()),
                         &mut tokens,
-                    )
+                    );
                 });
                 parse_expanded_include(&tokens, dir_span)
             };
@@ -457,7 +457,7 @@ impl Preprocessor {
             self.ctx.expand_tokens(
                 &mut TokenSource::new(self.source.inner_mut().in_line()),
                 &mut tokens,
-            )
+            );
         });
 
         if errored {
@@ -518,7 +518,7 @@ impl Preprocessor {
         if tok.kind == PpTokenKind::Ident(Ident::ONCE) {
             let source_file = self.source.inner().current().source().file();
 
-            debug!("#pragma once `{}`", source_file.canonical_path().display(),);
+            debug!("#pragma once `{}`", source_file.canonical_path().display());
             if self.source.inner().depth() == 0 {
                 emit_warn!(tok.span, "`#pragma once` in main file");
             }
