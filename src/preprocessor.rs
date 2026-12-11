@@ -394,14 +394,13 @@ impl Preprocessor {
     }
 
     fn resolve_include(&self, kind: HeaderKind, name: &[u8], include_site: Span) -> Lexer {
-        let path_str = str::from_utf8(name).unwrap_or_else(|_| {
-            emit_fatal!(include_site, "non-UTF-8 path in `#include` directive")
-        });
-        let rel = Path::new(path_str);
+        let rel = bytes_to_path(name)
+            .unwrap_or_else(|| emit_fatal!(include_site, "non-UTF-8 path in `#include` directive"));
 
         if rel.is_absolute() {
-            return try_open_header(rel, include_site)
-                .unwrap_or_else(|| emit_fatal!(include_site, "`{path_str}`: file not found"));
+            return try_open_header(rel, include_site).unwrap_or_else(|| {
+                emit_fatal!(include_site, "`{}`: file not found", rel.display())
+            });
         }
 
         // For `#include "..."`, check the parent directory of the current file first
@@ -414,13 +413,10 @@ impl Preprocessor {
             }
         }
 
-        for dir in &self.include_dirs {
-            if let Some(lexer) = try_open_header(&join_dir(dir, rel), include_site) {
-                return lexer;
-            }
-        }
-
-        emit_fatal!(include_site, "`{path_str}`: file not found")
+        self.include_dirs
+            .iter()
+            .find_map(|dir| try_open_header(&join_dir(dir, rel), include_site))
+            .unwrap_or_else(|| emit_fatal!(include_site, "`{}`: file not found", rel.display()))
     }
 
     fn handle_error(&mut self, dir_span: Span) {
@@ -583,6 +579,23 @@ fn parse_expanded_include(
             )
         }
         _ => emit_fatal!(dir_span, "`#include` expects \"FILENAME\" or <FILENAME>"),
+    }
+}
+
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "returns None on non-Unix for non-UTF-8 paths"
+    )
+)]
+fn bytes_to_path(bytes: &[u8]) -> Option<&Path> {
+    cfg_select! {
+        unix => {
+            use std::os::unix::ffi::OsStrExt as _;
+            Some(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+        }
+        _ => str::from_utf8(bytes).ok().map(Path::new),
     }
 }
 
