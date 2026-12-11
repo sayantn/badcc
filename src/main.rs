@@ -3,42 +3,53 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
-
 use badcc::{Lexer, Preprocessor, TargetOptions, Whitespace};
-
-#[derive(Debug, Parser)]
-#[command(name = "badcc", about = "A Bad C compiler")]
-struct Cli {
-    /// Input C source file
-    file: PathBuf,
-
-    /// Write output to FILE instead of stdout
-    #[arg(short = 'o', long = "output", value_name = "FILE")]
-    output: Option<PathBuf>,
-
-    /// Add directory to `#include` search path
-    #[arg(short = 'I', long = "include", value_name = "DIR")]
-    include_dirs: Vec<PathBuf>,
-}
+use clap::{Arg, ArgAction, Command, value_parser};
 
 fn main() -> ExitCode {
     env_logger::init();
 
-    let cli = Cli::parse();
+    let matches = Command::new("badcc")
+        .arg(
+            Arg::new("input")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("output")
+                .short('o')
+                .long("output")
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("include")
+                .short('I')
+                .long("include")
+                .action(ArgAction::Append)
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .get_matches();
 
-    let lexer = match Lexer::open(&cli.file) {
+    let input: &PathBuf = matches.get_one("input").unwrap();
+    let output: Option<&PathBuf> = matches.get_one("output");
+    let include_dirs: Vec<PathBuf> = matches
+        .get_many("include")
+        .unwrap_or_default()
+        .cloned()
+        .collect();
+
+    let lexer = match Lexer::open(input) {
         Ok(lexer) => lexer,
         Err(err) => {
-            eprintln!("error: failed to read `{}`: {err}", cli.file.display());
+            eprintln!("error: failed to read `{}`: {err}", input.display());
             return ExitCode::FAILURE;
         }
     };
 
-    let bytes = preprocess_to_vec(lexer, cli.include_dirs);
+    let bytes = preprocess_to_vec(lexer, include_dirs);
     badcc::abort_if_errors();
 
-    let write_res = if let Some(path) = &cli.output {
+    let write_res = if let Some(path) = output {
         fs::write(path, &bytes)
     } else {
         let mut stdout = io::stdout().lock();
