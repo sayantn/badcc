@@ -327,6 +327,17 @@ impl TargetOptions {
     }
     .build();
 
+    /// x86-64 Windows LLP64 (MSVC ABI).
+    pub const X86_64_WINDOWS: Self = TargetOptionsBuilder {
+        long: TypeLayout::natural(Size::B4),
+        wchar_rank: IntRank::Short,
+        wchar_signed: false,
+        size_rank: IntRank::LongLong,
+        ptrdiff_rank: IntRank::LongLong,
+        ..Self::X86_64_LINUX.to_builder()
+    }
+    .build();
+
     pub const fn to_builder(self) -> TargetOptionsBuilder {
         self.0
     }

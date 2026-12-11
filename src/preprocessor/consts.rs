@@ -5,6 +5,36 @@ use crate::{
     TargetOptions, TypeLayout,
 };
 
+#[derive(Clone, Copy)]
+enum Value {
+    Int(Spanned<TargetInt>),
+    Poison,
+}
+
+impl Value {
+    fn new(val: TargetInt, span: Span) -> Self {
+        Self::Int(Spanned::new(val, span))
+    }
+
+    fn from_opt(val: Option<TargetInt>, span: Span) -> Self {
+        val.map_or(Self::Poison, |v| Self::new(v, span))
+    }
+
+    fn as_int(self) -> Option<Spanned<TargetInt>> {
+        match self {
+            Self::Int(val) => Some(val),
+            Self::Poison => None,
+        }
+    }
+
+    fn with_span(self, span: Span) -> Self {
+        match self {
+            Self::Int(val) => Self::Int(Spanned::new(val.node, span)),
+            Self::Poison => Self::Poison,
+        }
+    }
+}
+
 pub(crate) fn parse(
     tokens: impl IntoIterator<Item = PpToken>,
     span: Span,
@@ -38,7 +68,7 @@ pub(crate) fn parse(
         return None;
     }
 
-    Some(!result.is_zero())
+    result.as_int().map(|v| !v.is_zero())
 }
 
 fn parse_expr(
@@ -46,24 +76,27 @@ fn parse_expr(
     min_bp: u8,
     eval: bool,
     target: TargetOptions,
-) -> Option<Spanned<TargetInt>> {
+) -> Option<Value> {
     let size = target.long_long().size();
-    let token = tokens.next()?;
+    let token = tokens
+        .next()
+        .expect("caller guarantees at least one token before parse_expr");
     let span = token.span;
 
     let mut lhs = match token.kind {
-        PpTokenKind::Ident(_) => Spanned::new(TargetInt::zero(size, true), span),
-        PpTokenKind::Number(number) => Spanned::new(
-            eval_int_literal(number.as_str().as_bytes(), span, size)?,
+        PpTokenKind::Ident(_) => Value::new(TargetInt::zero(size, true), span),
+        PpTokenKind::Number(number) => Value::from_opt(
+            eval_int_literal(number.as_str().as_bytes(), span, size),
             span,
         ),
         PpTokenKind::Quoted(kind, data) if kind.is_char() => {
-            let c = eval_char_literal(data.as_bytes(), kind.is_wide(), span, target)?;
-            Spanned::new(c.cast(size, c.is_signed()), span)
+            let val = eval_char_literal(data.as_bytes(), kind.is_wide(), span, target)
+                .map(|c| c.cast(size, c.is_signed()));
+            Value::from_opt(val, span)
         }
         PpTokenKind::Quoted(_, _) => {
             emit_err!(span, "invalid token in preprocessor expression");
-            return None;
+            Value::Poison
         }
         PpTokenKind::Punct(Punct::LParen) => {
             match tokens.peek().copied() {
@@ -87,7 +120,7 @@ fn parse_expr(
                     kind: PpTokenKind::Punct(Punct::RParen),
                     span: rparen,
                     ..
-                }) => Spanned::new(inner.node, span.merge(rparen)),
+                }) => inner.with_span(span.merge(rparen)),
                 Some(tok) => {
                     emit_err!(tok.span, [span], "missing `)` in expression");
                     return None;
@@ -104,24 +137,29 @@ fn parse_expr(
                 return None;
             }
             let rhs = parse_expr(tokens, 21, eval, target)?;
-            let val = match punct {
-                Punct::Plus => rhs.node,
-                Punct::Minus => {
-                    let (val, ov) = rhs.overflowing_neg();
-                    if eval && rhs.is_signed() && ov {
-                        emit_warn!(
-                            span,
-                            [rhs.span],
-                            "integer overflow in preprocessor expression"
-                        );
-                    }
-                    val
+            match rhs {
+                Value::Int(rhs) => {
+                    let val = match punct {
+                        Punct::Plus => rhs.node,
+                        Punct::Minus => {
+                            let (res, ov) = rhs.overflowing_neg();
+                            if eval && rhs.is_signed() && ov {
+                                emit_warn!(
+                                    span,
+                                    [rhs.span],
+                                    "integer overflow in preprocessor expression"
+                                );
+                            }
+                            res
+                        }
+                        Punct::Bang => TargetInt::from_bool(rhs.is_zero(), size, true),
+                        Punct::Tilde => !*rhs,
+                        _ => unreachable!(),
+                    };
+                    Value::new(val, span.merge(rhs.span))
                 }
-                Punct::Bang => TargetInt::from_bool(rhs.is_zero(), size, true),
-                Punct::Tilde => !*rhs,
-                _ => unreachable!(),
-            };
-            Spanned::new(val, span.merge(rhs.span))
+                Value::Poison => Value::Poison,
+            }
         }
         PpTokenKind::Punct(punct)
             if BinaryOp::from_punct(punct).is_some() || punct == Punct::Question =>
@@ -157,13 +195,13 @@ fn parse_expr(
             }
 
             let q_span = tokens.next().unwrap().span;
-            let cond = !lhs.is_zero();
+            let cond = lhs.as_int().map(|v| !v.is_zero());
 
             if tokens.peek().is_none() {
                 emit_err!(q_span, "operator `?` has no right operand");
                 return None;
             }
-            let then_val = parse_expr(tokens, 0, eval && cond, target)?;
+            let then_val = parse_expr(tokens, 0, eval && cond == Some(true), target)?;
             let colon_span = match tokens.next() {
                 Some(PpToken {
                     kind: PpTokenKind::Punct(Punct::Colon),
@@ -183,11 +221,16 @@ fn parse_expr(
                 emit_err!(colon_span, "operator `:` has no right operand");
                 return None;
             }
-            let else_val = parse_expr(tokens, 1, eval && !cond, target)?;
+            let else_val = parse_expr(tokens, 1, eval && cond == Some(false), target)?;
 
-            let signed = then_val.is_signed() && else_val.is_signed();
-            let val = (if cond { then_val.node } else { else_val.node }).cast(size, signed);
-            lhs = Spanned::new(val, lhs.span.merge(else_val.span));
+            lhs = match (lhs, then_val, else_val) {
+                (Value::Int(c), Value::Int(t), Value::Int(e)) => {
+                    let signed = t.is_signed() && e.is_signed();
+                    let val = (if !c.is_zero() { t.node } else { e.node }).cast(size, signed);
+                    Value::new(val, c.span.merge(e.span))
+                }
+                _ => Value::Poison,
+            };
             continue;
         }
 
@@ -202,9 +245,10 @@ fn parse_expr(
 
         let op_span = tokens.next().unwrap().span;
 
-        let rhs_eval = match op {
-            BinaryOp::LogicalAnd => eval && !lhs.is_zero(),
-            BinaryOp::LogicalOr => eval && lhs.is_zero(),
+        let rhs_eval = match (op, lhs) {
+            (BinaryOp::LogicalAnd, Value::Int(l)) => eval && !l.is_zero(),
+            (BinaryOp::LogicalOr, Value::Int(l)) => eval && l.is_zero(),
+            (BinaryOp::LogicalAnd | BinaryOp::LogicalOr, Value::Poison) => false,
             _ => eval,
         };
         if tokens.peek().is_none() {
@@ -213,7 +257,7 @@ fn parse_expr(
         }
         let rhs = parse_expr(tokens, priority + 1, rhs_eval, target)?;
 
-        lhs = process(op, op_span, lhs, rhs, eval)?;
+        lhs = process(op, op_span, lhs, rhs, eval);
     }
 
     Some(lhs)
@@ -270,11 +314,13 @@ fn eval_int_literal(number: &[u8], span: Span, size: Size) -> Option<TargetInt> 
         return None;
     }
 
-    if radix == 8 && matches!(number.first(), Some(b'8' | b'9')) {
+    if radix == 8
+        && let Some(&bad @ (b'8' | b'9')) = number.first()
+    {
         emit_err!(
             span,
             "invalid digit `{}` in octal constant",
-            char::from(number[0])
+            char::from(bad)
         );
         return None;
     }
@@ -316,84 +362,155 @@ fn check_suffix(suffix: &[u8]) -> Option<bool> {
 }
 
 fn eval_char_literal(
-    mut contents: &[u8],
+    contents: &[u8],
     wide: bool,
     span: Span,
     target: TargetOptions,
 ) -> Option<TargetInt> {
-    let layout = if wide { target.wchar_t() } else { target.int() };
-    let size = layout.size();
-    let signed = !wide || target.wchar_signed();
-
     if contents.is_empty() {
         emit_err!(span, "empty character constant");
         return None;
     }
 
     if wide {
-        let max = u32::MAX >> (32 - size.bits());
-        let mut last = 0;
-        let mut count = 0usize;
-
-        while let Some(&byte) = contents.split_off_first() {
-            last = if byte == b'\\' {
-                escape_sequence(&mut contents, max, span)?
-            } else {
-                // TODO: handle platform-specific encodings
-                u32::from(byte)
-            };
-            count += 1;
-        }
-
-        if count > 1 {
-            emit_warn!(span, "multi-character wide character constant");
-        }
-
-        Some(TargetInt::from_u128_trunc(u128::from(last), size, signed))
+        eval_wide_char_literal(contents, span, target)
     } else {
-        let max = u32::from(u8::MAX);
-        let mut acc = 0u128;
-        let mut count = 0usize;
-
-        while let Some(&byte) = contents.split_off_first() {
-            let byte = if byte == b'\\' {
-                escape_sequence(&mut contents, max, span)?
-            } else {
-                u32::from(byte)
-            };
-            acc = (acc << 8) | u128::from(byte);
-            count += 1;
-        }
-
-        if count == 1 {
-            Some(
-                TargetInt::from_u128_trunc(acc, TypeLayout::CHAR.size(), target.char_signed())
-                    .cast(size, signed),
-            )
-        } else {
-            if count > usize::from(size.bytes()) {
-                emit_warn!(
-                    span,
-                    "multi-character literal with {count} characters exceeds `int` size of {} bytes",
-                    size.bytes()
-                );
-            } else {
-                emit_warn!(span, "multi-character character constant");
-            }
-            Some(TargetInt::from_u128_trunc(acc, size, signed))
-        }
+        eval_narrow_char_literal(contents, span, target)
     }
 }
 
-fn escape_sequence(bytes: &mut &[u8], max: u32, span: Span) -> Option<u32> {
-    debug_assert!((u128::from(max) + 1).is_power_of_two());
+fn eval_wide_char_literal(contents: &[u8], span: Span, target: TargetOptions) -> Option<TargetInt> {
+    let Ok(s) = str::from_utf8(contents) else {
+        emit_err!(span, "invalid UTF-8 in wide character constant");
+        return None;
+    };
 
+    let size = target.wchar_t().size();
+    let mut chars = s.chars();
+    let mut last = 0;
+    let mut count = 0usize;
+
+    while let Some(ch) = chars.next() {
+        last = if ch == '\\' {
+            let tail = chars.as_str();
+            let mut bytes = tail.as_bytes();
+            match parse_escape(&mut bytes, size, span) {
+                Escape::Valid(val) => {
+                    chars = tail[tail.len() - bytes.len()..].chars();
+                    val
+                }
+                Escape::Unknown => {
+                    let Some(esc) = chars.next() else {
+                        unreachable!(
+                            "lexer guarantees a character following `\\` in quoted literals"
+                        )
+                    };
+                    emit_warn!(span, "unknown escape sequence: `\\{}`", esc.escape_debug());
+                    encode_wide_char(esc, size, span)?
+                }
+                Escape::Error => return None,
+            }
+        } else {
+            encode_wide_char(ch, size, span)?
+        };
+        count += 1;
+    }
+
+    if count > 1 {
+        emit_warn!(span, "multi-character wide character constant");
+    }
+
+    Some(TargetInt::from_u128_trunc(
+        u128::from(last),
+        size,
+        target.wchar_signed(),
+    ))
+}
+
+fn eval_narrow_char_literal(
+    mut contents: &[u8],
+    span: Span,
+    target: TargetOptions,
+) -> Option<TargetInt> {
+    let size = target.int().size();
+    let mut acc = 0u128;
+    let mut count = 0usize;
+
+    while let Some(&byte) = contents.split_off_first() {
+        let byte = if byte == b'\\' {
+            match parse_escape(&mut contents, Size::B1, span) {
+                Escape::Valid(val) => val,
+                Escape::Unknown => {
+                    let Some(&other) = contents.split_off_first() else {
+                        unreachable!("lexer guarantees a byte following `\\` in quoted literals")
+                    };
+                    emit_warn!(
+                        span,
+                        "unknown escape sequence: `\\{}`",
+                        other.escape_ascii()
+                    );
+                    u32::from(other)
+                }
+                Escape::Error => return None,
+            }
+        } else {
+            u32::from(byte)
+        };
+        acc = (acc << 8) | u128::from(byte);
+        count += 1;
+    }
+
+    if count == 1 {
+        Some(
+            TargetInt::from_u128_trunc(acc, TypeLayout::CHAR.size(), target.char_signed())
+                .cast(size, true),
+        )
+    } else {
+        if count > usize::from(size.bytes()) {
+            emit_warn!(
+                span,
+                "multi-character literal with {count} characters exceeds `int` size of {} bytes",
+                size.bytes()
+            );
+        } else {
+            emit_warn!(span, "multi-character character constant");
+        }
+        Some(TargetInt::from_u128_trunc(acc, size, true))
+    }
+}
+
+fn encode_wide_char(ch: char, size: Size, span: Span) -> Option<u32> {
+    let fits = match size {
+        Size::B1 => ch.len_utf8() == 1,
+        Size::B2 => ch.len_utf16() == 1,
+        Size::B4 => true,
+        _ => unreachable!("wchar_t is at most 4 bytes"),
+    };
+    if fits {
+        Some(u32::from(ch))
+    } else {
+        emit_err!(
+            span,
+            "character `{ch}` (U+{:04X}) cannot be represented in a single `wchar_t`",
+            u32::from(ch)
+        );
+        None
+    }
+}
+
+enum Escape {
+    Valid(u32),
+    Unknown,
+    Error,
+}
+
+fn parse_escape(bytes: &mut &[u8], size: Size, span: Span) -> Escape {
+    let max = u32::try_from(size.unsigned_max()).expect("character width is at most 4 bytes");
     let Some((&esc, rest)) = bytes.split_first() else {
         unreachable!("lexer guarantees a byte following `\\` in quoted literals")
     };
-    *bytes = rest;
 
-    Some(match esc {
+    let val = match esc {
         b'\'' => u32::from(b'\''),
         b'"' => u32::from(b'"'),
         b'?' => u32::from(b'?'),
@@ -407,30 +524,32 @@ fn escape_sequence(bytes: &mut &[u8], max: u32, span: Span) -> Option<u32> {
         b'v' => 0x0b,
 
         b'0'..=b'7' => {
+            *bytes = rest;
             let mut val = u32::from(esc - b'0');
             for _ in 0..2 {
-                let Some((&next @ b'0'..=b'7', rest)) = bytes.split_first() else {
+                let Some((&next @ b'0'..=b'7', tail)) = bytes.split_first() else {
                     break;
                 };
-                *bytes = rest;
+                *bytes = tail;
                 val = (val << 3) | u32::from(next - b'0');
             }
             if val > max {
                 emit_warn!(span, "octal escape sequence out of range");
                 val &= max;
             }
-            val
+            return Escape::Valid(val);
         }
 
         b'x' => {
+            *bytes = rest;
             let mut val = 0u32;
             let mut seen_digit = false;
             let mut overflowed = false;
 
-            while let Some((&b, rest)) = bytes.split_first()
+            while let Some((&b, tail)) = bytes.split_first()
                 && let Some(digit) = hex_digit(b)
             {
-                *bytes = rest;
+                *bytes = tail;
 
                 seen_digit = true;
                 overflowed |= val > (max >> 4);
@@ -439,24 +558,20 @@ fn escape_sequence(bytes: &mut &[u8], max: u32, span: Span) -> Option<u32> {
 
             if !seen_digit {
                 emit_err!(span, "`\\x` used with no following hex digits");
-                return None;
+                return Escape::Error;
             }
             if overflowed {
                 emit_warn!(span, "hex escape sequence out of range");
             }
 
-            val
+            return Escape::Valid(val);
         }
 
-        other => {
-            emit_warn!(
-                span,
-                "unknown escape sequence: `\\{}`",
-                other.escape_ascii()
-            );
-            u32::from(other)
-        }
-    })
+        _ => return Escape::Unknown,
+    };
+
+    *bytes = rest;
+    Escape::Valid(val)
 }
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -540,14 +655,12 @@ fn common_sign(lhs: TargetInt, rhs: TargetInt) -> (TargetInt, TargetInt) {
     (lhs.cast(lhs.size(), signed), rhs.cast(rhs.size(), signed))
 }
 
-fn process(
-    op: BinaryOp,
-    op_span: Span,
-    lhs: Spanned<TargetInt>,
-    rhs: Spanned<TargetInt>,
-    eval: bool,
-) -> Option<Spanned<TargetInt>> {
+fn process(op: BinaryOp, op_span: Span, lhs: Value, rhs: Value, eval: bool) -> Value {
     use BinaryOp::*;
+
+    let (Value::Int(lhs), Value::Int(rhs)) = (lhs, rhs) else {
+        return Value::Poison;
+    };
 
     let span = lhs.span.merge(rhs.span);
     let size = lhs.size();
@@ -609,7 +722,7 @@ fn process(
                 }
                 Div | Rem => {
                     if !eval {
-                        return Some(Spanned::new(TargetInt::zero(size, l.is_signed()), span));
+                        return Value::new(TargetInt::zero(size, l.is_signed()), span);
                     }
                     let divided = if op == Div {
                         l.checked_div(r)
@@ -620,7 +733,7 @@ fn process(
                         Ok(val) => val,
                         Err(DivError::ByZero) => {
                             emit_err!(op_span, [lhs.span, rhs.span], "division by zero in `#if`");
-                            return None;
+                            return Value::Poison;
                         }
                         Err(DivError::SignedOverflow) => {
                             emit_warn!(
@@ -641,7 +754,7 @@ fn process(
         }
     };
 
-    Some(Spanned::new(val, span))
+    Value::new(val, span)
 }
 
 #[cfg(test)]
@@ -649,14 +762,20 @@ mod tests {
     use super::*;
     use crate::Lexer;
 
-    fn eval(expr: &str, target: TargetOptions) -> Option<bool> {
-        let mut lex = Lexer::from_bytes("expr.c", format!("{expr}\n").into_bytes());
+    fn eval_bytes(expr: &[u8], target: TargetOptions) -> Option<bool> {
+        let mut src = expr.to_vec();
+        src.push(b'\n');
+        let mut lex = Lexer::from_bytes("expr.c", src);
         let mut toks = Vec::new();
         while let Some(t) = lex.next_token() {
             toks.push(t);
         }
         let span = toks[0].span;
         parse(toks, span, target)
+    }
+
+    fn eval(expr: &str, target: TargetOptions) -> Option<bool> {
+        eval_bytes(expr.as_bytes(), target)
     }
 
     #[test]
@@ -689,11 +808,61 @@ mod tests {
     }
 
     #[test]
+    fn target_char_and_wide_literals() {
+        let linux = TargetOptions::X86_64_LINUX;
+        let arm64 = TargetOptions::AARCH64_LINUX;
+        let win64 = TargetOptions::X86_64_WINDOWS;
+
+        assert_eq!(eval("'\\xff' < 0", linux), Some(true));
+        assert_eq!(eval("'\\xff' < 0", arm64), Some(false));
+
+        assert_eq!(eval("L'é' == 0xE9", linux), Some(true));
+        assert_eq!(eval("L'😀' == 0x1F600", linux), Some(true));
+        assert_eq!(eval("L'\\x41é' == 0xE9", linux), Some(true));
+        assert_eq!(eval("L'\\é' == 0xE9", linux), Some(true));
+
+        assert_eq!(eval("L'é' == 0xE9", win64), Some(true));
+        assert_eq!(eval("L'😀'", win64), None);
+
+        // Unsigned `wchar_t` promotes to `uintmax_t` in `#if`.
+        assert_eq!(eval("L'\\xffff' > 0", win64), Some(true));
+        assert_eq!(eval("L'\\xffffffff' > 0", arm64), Some(true));
+        assert_eq!(eval("L'\\xffffffff' < 0", linux), Some(true));
+
+        // Raw non-UTF-8 byte: legal in narrow char, error in wide char.
+        assert_eq!(eval_bytes(b"'\xff' == -1", linux), Some(true));
+        assert_eq!(eval_bytes(b"L'\xff'", linux), None);
+    }
+
+    #[test]
     fn invalid_expressions() {
         let t = TargetOptions::X86_64_LINUX;
         for expr in [
-            "1 / 0", "1 % 0", "1.5", "0x1p2", "08", "1foo", "()", "(1 + 2", "1 + 2)", "1 +", "+",
-            "1 ? 2", "1 : 2", "1 2", "\"str\"", "''", "'\\x'",
+            "1 / 0",
+            "1 % 0",
+            "(1 / 0) / 0",
+            "1 / (1 / 0)",
+            "1 / 0 + 2 / 0",
+            "(1 / 0) || (2 / 0)",
+            "1 || ''",
+            "1 ? 42 : ''",
+            "1.5",
+            "0x1p2",
+            "08",
+            "1foo",
+            "()",
+            "(1 + 2",
+            "1 + 2)",
+            "1 +",
+            "+",
+            "1 ? 2",
+            "1 : 2",
+            "1 2",
+            "\"str\"",
+            "''",
+            "'\\x'",
+            "L''",
+            "L'\\x'",
         ] {
             assert_eq!(eval(expr, t), None, "expected error for `{expr}`");
         }
