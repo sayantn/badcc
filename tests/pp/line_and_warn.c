@@ -26,3 +26,16 @@ int c = __LINE__;
 int ctr0 = __COUNTER__;
 int ctr1 = __COUNTER__;
 int lvl = __INCLUDE_LEVEL__;
+
+// #line with a trailing multiline block comment: next line is 200, not 203
+#line 200 /*
+spanning
+multiple
+lines
+*/
+int after_multiline_comment = __LINE__;
+
+// #line with a trailing line splice: next line is 300, not 301
+#line 300 \
+
+int after_line_splice = __LINE__;

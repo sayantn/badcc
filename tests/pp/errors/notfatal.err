@@ -126,4 +126,11 @@ notfatal.c:48:10: note: in expansion of macro `EMPTY_Q`
 48 | #include EMPTY_Q
    |          ^^^^^^^
 
-1 warning and 22 errors generated.
+notfatal.c:45:17: error: empty filename in `#include`
+45 | #define EMPTY_A <>
+   |                 ^^
+notfatal.c:49:10: note: in expansion of macro `EMPTY_A`
+49 | #include EMPTY_A
+   |          ^^^^^^^
+
+1 warning and 23 errors generated.

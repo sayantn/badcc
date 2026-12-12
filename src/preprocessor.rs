@@ -66,12 +66,9 @@ impl Preprocessor {
                 return false;
             };
 
-            let depth = self.source.inner().depth();
-            self.ctx.include_level = depth;
-
             // Catch `#if 1` left open at EOF of an `#include`d header.
             if let Some(top) = self.cond_stack.last()
-                && depth < top.depth
+                && self.source.inner().depth() < top.depth
             {
                 emit_fatal!(top.span, "unterminated `#if`");
             }
@@ -562,12 +559,13 @@ impl Preprocessor {
         };
         debug!("#line {line} {file:?}");
 
-        dir_span
-            .merge(tokens.last().unwrap().span)
-            .push_line_override(line, file);
+        let lexer = self.source.inner_mut().current_mut();
+        lexer
+            .source()
+            .push_line_override(lexer.last_line_end_phys(), line, file);
     }
 
-    fn handle_pragma(&mut self, _dir_span: Span) {
+    fn handle_pragma(&mut self, dir_span: Span) {
         let Some(tok) = self.source.inner_mut().next_in_line() else {
             return;
         };
@@ -576,7 +574,7 @@ impl Preprocessor {
 
             debug!("#pragma once `{}`", source_file.canonical_path().display());
             if self.source.inner().depth() == 0 {
-                emit_warn!(tok.span, "`#pragma once` in main file");
+                emit_warn!(dir_span.merge(tok.span), "`#pragma once` in main file");
             }
             self.includes.mark_pragma_once(source_file);
             self.warn_trailing_tokens("pragma once");

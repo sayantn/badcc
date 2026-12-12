@@ -1,0 +1,4 @@
+# Clang's lexer advances line counts per physical newline inside a multiline
+# block comment trailing `#line`, whereas GCC and badcc anchor `#line` to the
+# directive's terminating newline.
+clang

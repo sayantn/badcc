@@ -182,6 +182,29 @@ impl SourceInstance {
             (line, ov.file)
         }
     }
+
+    /// Records a `#line` directive whose terminating newline is at `nl_phys`.
+    pub(crate) fn push_line_override(
+        self,
+        nl_phys: usize,
+        logical_line: usize,
+        file: Option<QuotedData>,
+    ) {
+        let end_idx = self.0.file.line_index(nl_phys);
+        let offset = self.0.file.line_starts()[end_idx + 1];
+        let phys_line = end_idx + 2;
+
+        let mut overrides = self.0.line_overrides.borrow_mut();
+        let file =
+            file.unwrap_or_else(|| overrides.last().map_or(self.0.default_file, |ov| ov.file));
+
+        overrides.push(LineOverride {
+            offset,
+            phys_line,
+            logical_line,
+            file,
+        });
+    }
 }
 
 impl PartialEq for SourceInstance {
@@ -412,6 +435,12 @@ impl Span {
         })
     }
 
+    pub fn include_level(self) -> usize {
+        self.ancestors()
+            .filter(|e| matches!(e.data(), ExpansionData::Include { .. }))
+            .count()
+    }
+
     /// Outermost call-site span (needed for `__LINE__` and `__FILE__` inside macros).
     pub fn root(mut self) -> Self {
         while let Some(exp) = self.parent {
@@ -446,26 +475,6 @@ impl Span {
             (starts.partition_point(|&s| s < self.end()) - 1).min(last_line)
         };
         (start, end)
-    }
-
-    /// Records a `#line` directive taking effect on the physical line after `self`.
-    pub(crate) fn push_line_override(self, logical_line: usize, file: Option<QuotedData>) {
-        let (_, end_idx) = self.physical_line_range();
-        let offset = self.src.file().line_starts()[end_idx + 1];
-        let phys_line = end_idx + 2;
-
-        let mut overrides = self.src.0.line_overrides.borrow_mut();
-        let file = file.unwrap_or_else(|| {
-            overrides
-                .last()
-                .map_or(self.src.0.default_file, |ov| ov.file)
-        });
-        overrides.push(LineOverride {
-            offset,
-            phys_line,
-            logical_line,
-            file,
-        });
     }
 
     pub fn merge(mut self, mut other: Self) -> Self {

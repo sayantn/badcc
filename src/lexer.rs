@@ -264,6 +264,17 @@ impl Lexer {
         self.lex(whitespace)
     }
 
+    pub(crate) fn last_line_end_phys(&mut self) -> usize {
+        if self.at_bol && self.offset > 0 && self.bytes[self.offset - 1] == b'\n' {
+            let nl = self.offset - 1;
+            self.advance_edits_while(|e| e.logical_offset <= nl);
+            nl + self.phys_delta
+        } else {
+            debug_assert_eq!(self.offset, self.bytes.len());
+            self.source.file().bytes().len() - 1
+        }
+    }
+
     pub fn next_header_name(&mut self) -> Option<(HeaderKind, &'static [u8], Span)> {
         self.skip_horizontal_whitespace()?;
 

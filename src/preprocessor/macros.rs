@@ -72,7 +72,6 @@ impl Macro {
 #[derive(Debug)]
 pub(super) struct MacroExpansionCtx {
     pub(super) macros: HashMap<Ident, Macro>,
-    pub(super) include_level: usize,
     hidesets: RefCell<HidesetTable>,
     counter: Cell<u32>,
     date: QuotedData,
@@ -84,7 +83,6 @@ impl MacroExpansionCtx {
         let now = ZonedDateTime::now();
         Self {
             macros: HashMap::new(),
-            include_level: 0,
             hidesets: RefCell::new(HidesetTable::new()),
             counter: Cell::new(0),
             date: QuotedData::intern(now.strftime("%b %e %Y").to_string().as_bytes()),
@@ -415,7 +413,7 @@ impl MacroExpansionCtx {
                 self.counter.set(n.wrapping_add(1));
                 Number(PpNumber::intern(&n.to_string()))
             }
-            Ident::__INCLUDE_LEVEL__ => Number(PpNumber::intern(&self.include_level.to_string())),
+            Ident::__INCLUDE_LEVEL__ => Number(PpNumber::intern(&span.include_level().to_string())),
             _ => return None,
         })
     }
@@ -497,16 +495,24 @@ impl MacroExpansionCtx {
         };
 
         let mut expanded = Vec::new();
-        crate::abort_on_error(|| {
+        let ((), errored) = crate::check_errors(|| {
             self.expand_tokens(&mut TokenSource::new(raw.into_iter()), &mut expanded);
         });
+        if errored {
+            return (false, rparen_span);
+        }
 
         let full_span = has_inc_token.span.merge(rparen_span);
-        let Some((kind, name, _)) =
+        let Some((kind, name, header_span)) =
             include::parse_expanded_header(&expanded, full_span, "__has_include", true)
         else {
             return (false, rparen_span);
         };
+
+        if name.is_empty() {
+            emit_err!(header_span, "empty filename in `__has_include`");
+            return (false, rparen_span);
+        }
 
         (includes.has_header(kind, &name, current_dir), rparen_span)
     }

@@ -332,19 +332,21 @@ fn format_windowed_line(
     gutter_width: usize,
     max_width: usize,
 ) -> WindowedLine {
-    let line = String::from_utf8_lossy(line_bytes);
-    let mut chars = Vec::with_capacity(line.len());
-    let mut char_marks = Vec::with_capacity(line.len());
-    let mut cols = Vec::with_capacity(line.len() + 1);
+    let mut chars = Vec::with_capacity(line_bytes.len());
+    let mut char_marks = Vec::with_capacity(line_bytes.len());
+    let mut cols = Vec::with_capacity(line_bytes.len() + 1);
     cols.push(0);
     let mut cur_col = 0;
 
     let mut primary_col_start = None;
 
-    for (byte_idx, ch) in line.char_indices() {
-        let mark = if primary.contains(&byte_idx) {
+    let mut push = |byte_range: Range<usize>, ch: char| {
+        let overlaps = |r: &Range<usize>| {
+            !r.is_empty() && r.start < byte_range.end && r.end > byte_range.start
+        };
+        let mark = if overlaps(&primary) {
             Mark::Primary
-        } else if secondary.iter().any(|r| r.contains(&byte_idx)) {
+        } else if secondary.iter().any(overlaps) {
             Mark::Secondary
         } else {
             Mark::None
@@ -367,6 +369,21 @@ fn format_windowed_line(
             char_marks.push(mark);
             cur_col += ch.width().unwrap_or(0);
             cols.push(cur_col);
+        }
+    };
+
+    let mut offset = 0;
+    for chunk in line_bytes.utf8_chunks() {
+        for (rel, ch) in chunk.valid().char_indices() {
+            let start = offset + rel;
+            push(start..start + ch.len_utf8(), ch);
+        }
+        offset += chunk.valid().len();
+
+        if !chunk.invalid().is_empty() {
+            let end = offset + chunk.invalid().len();
+            push(offset..end, char::REPLACEMENT_CHARACTER);
+            offset = end;
         }
     }
 
@@ -555,14 +572,16 @@ mod tests {
 
         let win = format_windowed_line(b"1 * 2 / 0", 6..7, &[0..5, 8..9], 4, 80);
         assert_eq!(render_underline(&win.col_marks), "~~~~~ ^ ~");
+
+        let win = format_windowed_line(b"'\xff' / 0", 4..5, &[], 4, 80);
+        assert_eq!(render_underline(&win.col_marks), "    ^");
     }
 
     #[test]
     fn lines_cover_ignores_logical_line_collisions() {
         let src = SourceInstance::from_bytes("t.c", b"aaa\nbbb\n".to_vec());
-        let span = Span::new(src, 1, 1);
         // Different physical lines, same logical line (e.g. after `#line 1`).
-        span.push_line_override(1, None);
+        src.push_line_override(1, 1, None);
         let line1 = Span::new(src, 0, 3);
         let line2 = Span::new(src, 4, 3);
         assert!(!lines_cover(line1, line2));
