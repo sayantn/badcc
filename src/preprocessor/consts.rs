@@ -273,6 +273,11 @@ fn eval_int_literal(number: &[u8], span: Span, size: Size) -> Option<TargetInt> 
             return None;
         }
         (rest, 16)
+    } else if let Some(rest) = number
+        .strip_prefix(b"0b")
+        .or_else(|| number.strip_prefix(b"0B"))
+    {
+        (rest, 2)
     } else {
         if number.iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
             emit_err!(span, "floating point literal in preprocessor expression");
@@ -295,6 +300,7 @@ fn eval_int_literal(number: &[u8], span: Span, size: Size) -> Option<TargetInt> 
             16 => hex_digit(byte),
             10 => byte.is_ascii_digit().then(|| byte - b'0'),
             8 => matches!(byte, b'0'..=b'7').then(|| byte - b'0'),
+            2 => matches!(byte, b'0' | b'1').then(|| byte - b'0'),
             _ => unreachable!(),
         };
         let Some(digit) = digit else {
@@ -309,19 +315,28 @@ fn eval_int_literal(number: &[u8], span: Span, size: Size) -> Option<TargetInt> 
         overflowed |= mul_ov | add_ov;
     }
 
-    if !seen_digit {
-        emit_err!(span, "invalid integer constant");
-        return None;
+    match (radix, number.first()) {
+        (8, Some(&bad @ (b'8' | b'9'))) => {
+            emit_err!(
+                span,
+                "invalid digit `{}` in octal constant",
+                char::from(bad)
+            );
+            return None;
+        }
+        (2, Some(&bad @ b'2'..=b'9')) => {
+            emit_err!(
+                span,
+                "invalid digit `{}` in binary constant",
+                char::from(bad)
+            );
+            return None;
+        }
+        _ => {}
     }
 
-    if radix == 8
-        && let Some(&bad @ (b'8' | b'9')) = number.first()
-    {
-        emit_err!(
-            span,
-            "invalid digit `{}` in octal constant",
-            char::from(bad)
-        );
+    if !seen_digit {
+        emit_err!(span, "invalid integer constant");
         return None;
     }
 
