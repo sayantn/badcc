@@ -83,7 +83,7 @@ pub(super) fn parse_expanded_header(
     directive: &str,
     trailing_is_err: bool,
 ) -> Option<(HeaderKind, Cow<'static, [u8]>, Span)> {
-    match tokens {
+    let (kind, name, span) = match tokens {
         [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::String, data) = tok.kind => {
             if let Some(extra) = rest.first() {
                 if trailing_is_err {
@@ -92,7 +92,7 @@ pub(super) fn parse_expanded_header(
                 }
                 emit_warn!(extra.span, "extra tokens at end of `{directive}` directive");
             }
-            Some((HeaderKind::Quoted, data.as_bytes().into(), tok.span))
+            (HeaderKind::Quoted, Cow::Borrowed(data.as_bytes()), tok.span)
         }
         [lt, rest @ ..] if lt.kind == PpTokenKind::Punct(Punct::Lt) => {
             // Find the *first* `>`, not `tokens.last()`, so `<a.h> <b.h>` warns instead of
@@ -121,17 +121,24 @@ pub(super) fn parse_expanded_header(
                 tok.kind.write_bytes(&mut bytes);
             }
 
-            Some((
+            (
                 HeaderKind::Angled,
                 bytes.into(),
                 lt.span.merge(rest[gt_idx].span),
-            ))
+            )
         }
         _ => {
             emit_err!(ctx_span, "`{directive}` expects \"FILENAME\" or <FILENAME>");
-            None
+            return None;
         }
+    };
+
+    if name.is_empty() {
+        emit_err!(span, "empty filename in `{directive}`");
+        return None;
     }
+
+    Some((kind, name, span))
 }
 
 #[cfg_attr(

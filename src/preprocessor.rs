@@ -292,15 +292,22 @@ impl Preprocessor {
                         break;
                     };
                     if next.kind == PpTokenKind::Punct(Punct::LParen)
-                        && let Some((kind, name, _)) = self.source.inner_mut().next_header_name()
+                        && let Some((kind, name, header_span)) =
+                            self.source.inner_mut().next_header_name()
                     {
                         let name = name.to_vec();
                         match self.source.inner_mut().next_in_line() {
                             Some(rparen) if rparen.kind == PpTokenKind::Punct(Punct::RParen) => {
-                                let current_path = self.source.inner().current().source().path();
-                                let current_dir = current_path.parent().unwrap();
+                                let found = if name.is_empty() {
+                                    emit_err!(header_span, "empty filename in `__has_include`");
+                                    false
+                                } else {
+                                    let current_path =
+                                        self.source.inner().current().source().path();
+                                    let current_dir = current_path.parent().unwrap();
 
-                                let found = self.includes.has_header(kind, &name, current_dir);
+                                    self.includes.has_header(kind, &name, current_dir)
+                                };
                                 raw_tokens.push(PpToken {
                                     kind: PpTokenKind::Number(if found {
                                         PpNumber::ONE
@@ -439,7 +446,8 @@ impl Preprocessor {
             };
 
         if name.is_empty() {
-            emit_fatal!(header_span, "empty filename in `#include`");
+            emit_err!(header_span, "empty filename in `#include`");
+            return;
         }
 
         let include_site = dir_span.merge(header_span);
