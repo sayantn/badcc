@@ -111,4 +111,19 @@ notfatal.c:41:20: warning: `__VA_ARGS__` can only appear in the expansion of a C
 41 | #define WARN_VA(x) __VA_ARGS__
    |                    ^^^^^^^^^^^
 
-1 warning and 19 errors generated.
+notfatal.c:46:10: error: empty filename in `#include`
+46 | #include ""
+   |          ^^
+
+notfatal.c:47:10: error: empty filename in `#include`
+47 | #include <>
+   |          ^^
+
+notfatal.c:44:17: error: empty filename in `#include`
+44 | #define EMPTY_Q ""
+   |                 ^^
+notfatal.c:48:10: note: in expansion of macro `EMPTY_Q`
+48 | #include EMPTY_Q
+   |          ^^^^^^^
+
+1 warning and 22 errors generated.

@@ -17,9 +17,9 @@ A
 [1, 2, 3]
 [(1, 2), 3]
 printf("hi")
-printf("hi")
+printf("hi",)
 printf("hi",42, 2)
-printf("hi")
+printf("hi",)
 printf("hi",1, 2)
 fn()
 fn(,1, 2)
@@ -27,5 +27,3 @@ fn(,1, 2)
 "a, b, c"
 foo
 foobar, baz
-1 _end
-1, foo_end

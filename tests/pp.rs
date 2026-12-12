@@ -158,7 +158,7 @@ fn difftest(
 ) -> Result<(), Failed> {
     let oracle_out = Command::new(oracle)
         .current_dir(dir)
-        .args(["-E", "-P", "-std=c99", "-trigraphs", "-undef"])
+        .args(["-E", "-P", "-std=gnu23", "-trigraphs", "-undef"])
         .args(extra_args)
         .arg(file)
         .output()

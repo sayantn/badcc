@@ -1,0 +1,4 @@
+# GCC's libcpp checks header existence with open(), which succeeds on
+# directories ("foo") and empty paths ("", resolved as ".") on Linux.
+# Clang and badcc both return 0.
+gcc

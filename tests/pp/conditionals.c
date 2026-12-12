@@ -73,7 +73,7 @@ ok_escapes
 ok_empty_macro
 #endif
 
-// C23 #elifdef and #elifndef: taking #elifdef
+// C23 #elifdef / #elifndef: taking #elifdef and skipping trailing branches
 #if 0
 bad_elifdef_if
 #elifdef NOPE
@@ -86,7 +86,7 @@ bad_elifdef_after_taken
 bad_elifdef_else
 #endif
 
-// C23 #elifndef: taking #elifndef and skipping trailing #elifdef with invalid syntax
+// C23 #elifndef: taking #elifndef and skipping trailing #elifdef with invalid operand
 #ifdef NOPE
 bad_elifndef_ifdef
 #elifndef NOPE

@@ -59,13 +59,14 @@ VA(1)
 VA(1, 2, 3)
 VA((1, 2), 3)
 
-// GNU `, ## __VA_ARGS__` comma elision when __VA_ARGS__ is empty or omitted
+// GNU `, ## __VA_ARGS__` elides the comma only when __VA_ARGS__ is omitted,
+// not when an explicit empty argument is passed (`LOG("hi",)`)
 #define LOG(fmt, ...) printf(fmt, ##__VA_ARGS__)
 LOG("hi")
 LOG("hi",)
 LOG("hi", Z(), 2)
 
-// Forwarding __VA_ARGS__ through a wrapper macro
+// Forwarding __VA_ARGS__ through a wrapper macro (always passes an explicit comma)
 #define LOG2(fmt, ...) LOG(fmt, __VA_ARGS__)
 LOG2("hi")
 LOG2("hi", 1, 2)
@@ -84,8 +85,3 @@ VSTR(a, b, c)
 #define VCAT(a, ...) a ## __VA_ARGS__
 VCAT(foo)
 VCAT(foo, bar, baz)
-
-// `, ## __VA_ARGS__` chained with a trailing `##`
-#define VCHAIN(a, ...) a, ## __VA_ARGS__ ## _end
-VCHAIN(1)
-VCHAIN(1, foo)

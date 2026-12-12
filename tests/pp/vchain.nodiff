@@ -1,0 +1,3 @@
+# GNU `, ## __VA_ARGS__` chained with a trailing `##` is non-portable:
+# GCC and Clang disagree with each other and both reject VCHAIN(1).
+all

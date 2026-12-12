@@ -39,3 +39,12 @@ int ok;
 #define VREQ(a, b, ...) a b __VA_ARGS__
 VREQ(1)
 #define WARN_VA(x) __VA_ARGS__
+
+// Empty #include (direct and macro-expanded, quoted and angled) — non-fatal
+#define EMPTY_Q ""
+#define EMPTY_A <>
+#include ""
+#include <>
+#include EMPTY_Q
+#include EMPTY_A
+int ok_after_empty_include;

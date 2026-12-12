@@ -1,0 +1,17 @@
+has_include_direct.c:3:19: error: empty filename in `__has_include`
+3 | #if __has_include("") \
+  |                   ^^
+
+has_include_direct.c:4:22: error: empty filename in `__has_include`
+4 |     && __has_include(<>) \
+  |                      ^^
+
+has_include_direct.c:5:30: error: expected `)` after header name in `__has_include`, found `extra`
+5 |     && __has_include("abc.h" extra) \
+  |                     ~        ^^^^^
+
+has_include_direct.c:7:21: error: missing `)` after `__has_include`
+7 |     && __has_include("unclosed.h"
+  |                     ^
+
+4 errors generated.
