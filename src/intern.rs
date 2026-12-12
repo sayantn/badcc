@@ -219,6 +219,7 @@ preintern! {
         __VA_ARGS__       => "__VA_ARGS__",
         __COUNTER__       => "__COUNTER__",
         __INCLUDE_LEVEL__ => "__INCLUDE_LEVEL__",
+        __HAS_INCLUDE     => "__has_include",
 
         // --- Useful Later (Sema / Codegen) ---
         MAIN     => "main",

@@ -1,24 +1,23 @@
 mod consts;
 mod filestream;
 mod hideset;
+mod include;
 mod macros;
 
-use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::io;
 use std::num::IntErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use hashbrown::HashSet;
 use hashbrown::hash_map::Entry;
 use log::debug;
 
 use crate::{
-    HeaderKind, Ident, Lexer, PpToken, PpTokenKind, Punct, QuotedKind, SourceFile, Span,
-    TargetOptions, Whitespace,
+    Ident, Lexer, PpNumber, PpToken, PpTokenKind, Punct, QuotedKind, Span, TargetOptions,
+    Whitespace,
 };
 use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
+use include::IncludeCtx;
 use macros::{Macro, MacroExpansionCtx};
 
 #[derive(Debug, Clone, Copy)]
@@ -34,8 +33,7 @@ pub struct Preprocessor {
     source: TokenSource<FileStream>,
     ctx: MacroExpansionCtx,
     cond_stack: Vec<CondFrame>,
-    include_dirs: Vec<PathBuf>,
-    pragma_once: HashSet<SourceFile>,
+    includes: IncludeCtx,
     target: TargetOptions,
 
     temp: Vec<ExpToken>,
@@ -47,8 +45,7 @@ impl Preprocessor {
             source: TokenSource::new(FileStream::new(root)),
             ctx: MacroExpansionCtx::new(),
             cond_stack: Vec::new(),
-            include_dirs,
-            pragma_once: HashSet::new(),
+            includes: IncludeCtx::new(include_dirs),
             target,
 
             temp: Vec::new(),
@@ -286,11 +283,65 @@ impl Preprocessor {
     }
 
     fn eval_if_line(&mut self, dir_span: Span) -> bool {
+        let mut raw_tokens = Vec::new();
+        crate::abort_on_error(|| {
+            while let Some(tok) = self.source.inner_mut().next_in_line() {
+                if tok.kind == PpTokenKind::Ident(Ident::__HAS_INCLUDE) {
+                    let Some(next) = self.source.inner_mut().next_in_line() else {
+                        raw_tokens.push(tok);
+                        break;
+                    };
+                    if next.kind == PpTokenKind::Punct(Punct::LParen)
+                        && let Some((kind, name, _)) = self.source.inner_mut().next_header_name()
+                    {
+                        let name = name.to_vec();
+                        match self.source.inner_mut().next_in_line() {
+                            Some(rparen) if rparen.kind == PpTokenKind::Punct(Punct::RParen) => {
+                                let current_path = self.source.inner().current().source().path();
+                                let current_dir = current_path.parent().unwrap();
+
+                                let found = self.includes.has_header(kind, &name, current_dir);
+                                raw_tokens.push(PpToken {
+                                    kind: PpTokenKind::Number(if found {
+                                        PpNumber::ONE
+                                    } else {
+                                        PpNumber::ZERO
+                                    }),
+                                    whitespace: tok.whitespace,
+                                    span: tok.span.merge(rparen.span),
+                                });
+                            }
+                            Some(other) => {
+                                emit_err!(
+                                    other.span,
+                                    [next.span],
+                                    "expected `)` after header name in `__has_include`, found `{other}`"
+                                );
+                            }
+                            None => {
+                                emit_err!(next.span, "missing `)` after `__has_include`");
+                            }
+                        }
+                        continue;
+                    }
+                    raw_tokens.push(tok);
+                    raw_tokens.push(next);
+                } else {
+                    raw_tokens.push(tok);
+                }
+            }
+        });
+
+        let current_path = self.source.inner().current().source().path();
+        let current_dir = current_path.parent().unwrap();
+
         let mut expr_tokens = Vec::new();
         crate::abort_on_error(|| {
             self.ctx.expand_if_tokens(
-                &mut TokenSource::new(self.source.inner_mut().in_line()),
+                &mut TokenSource::new(raw_tokens.into_iter()),
                 &mut expr_tokens,
+                &self.includes,
+                current_dir,
             );
         });
 
@@ -381,7 +432,10 @@ impl Preprocessor {
                         &mut tokens,
                     );
                 });
-                parse_expanded_include(&tokens, dir_span)
+                crate::abort_on_error(|| {
+                    include::parse_expanded_header(&tokens, dir_span, "#include", false)
+                })
+                .expect("parse_expanded_header emits an error whenever it returns None")
             };
 
         if name.is_empty() {
@@ -393,8 +447,13 @@ impl Preprocessor {
             emit_fatal!(include_site, "#include nested too deeply");
         }
 
-        let lexer = self.resolve_include(kind, &name, include_site);
-        if self.pragma_once.contains(&lexer.source().file()) {
+        let current_path = self.source.inner().current().source().path();
+        let current_dir = current_path.parent().unwrap();
+
+        let lexer = self
+            .includes
+            .resolve(kind, &name, current_dir, include_site);
+        if self.includes.is_pragma_once(lexer.source().file()) {
             debug!(
                 "skipping `{}` (#pragma once)",
                 lexer.source().path().display()
@@ -407,32 +466,6 @@ impl Preprocessor {
             );
             self.source.inner_mut().push(lexer, include_site);
         }
-    }
-
-    fn resolve_include(&self, kind: HeaderKind, name: &[u8], include_site: Span) -> Lexer {
-        let rel = bytes_to_path(name)
-            .unwrap_or_else(|| emit_fatal!(include_site, "non-UTF-8 path in `#include` directive"));
-
-        if rel.is_absolute() {
-            return try_open_header(rel, include_site).unwrap_or_else(|| {
-                emit_fatal!(include_site, "`{}`: file not found", rel.display())
-            });
-        }
-
-        // For `#include "..."`, check the parent directory of the current file first
-        if kind == HeaderKind::Quoted {
-            let path = self.source.inner().current().source().path();
-            let parent = path.parent().unwrap();
-
-            if let Some(lexer) = try_open_header(&join_dir(parent, rel), include_site) {
-                return lexer;
-            }
-        }
-
-        self.include_dirs
-            .iter()
-            .find_map(|dir| try_open_header(&join_dir(dir, rel), include_site))
-            .unwrap_or_else(|| emit_fatal!(include_site, "`{}`: file not found", rel.display()))
     }
 
     fn handle_error(&mut self, dir_span: Span) {
@@ -537,7 +570,7 @@ impl Preprocessor {
             if self.source.inner().depth() == 0 {
                 emit_warn!(tok.span, "`#pragma once` in main file");
             }
-            self.pragma_once.insert(source_file);
+            self.includes.mark_pragma_once(source_file);
             self.warn_trailing_tokens("pragma once");
         }
     }
@@ -550,89 +583,6 @@ impl Preprocessor {
             );
             self.source.inner_mut().current_mut().skip_line();
         }
-    }
-}
-
-fn parse_expanded_include(
-    tokens: &[PpToken],
-    dir_span: Span,
-) -> (HeaderKind, Cow<'static, [u8]>, Span) {
-    match tokens {
-        [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::String, data) = tok.kind => {
-            if let Some(extra) = rest.first() {
-                emit_warn!(extra.span, "extra tokens at end of `#include` directive");
-            }
-            (HeaderKind::Quoted, data.as_bytes().into(), tok.span)
-        }
-        [lt, rest @ ..] if lt.kind == PpTokenKind::Punct(Punct::Lt) => {
-            // Find the *first* `>`, not `tokens.last()`, so `<a.h> <b.h>` warns instead of
-            // mangling into `"a.h> <b.h"`.
-            let Some(gt_idx) = rest
-                .iter()
-                .position(|t| t.kind == PpTokenKind::Punct(Punct::Gt))
-            else {
-                emit_fatal!(lt.span, "missing terminating `>` character");
-            };
-
-            if let Some(extra) = rest.get(gt_idx + 1) {
-                emit_warn!(extra.span, "extra tokens at end of `#include` directive");
-            }
-
-            let mut bytes = Vec::new();
-            for (i, tok) in rest[..gt_idx].iter().enumerate() {
-                if i > 0 && tok.whitespace.is_space() {
-                    bytes.push(b' ');
-                }
-                tok.kind.write_bytes(&mut bytes);
-            }
-
-            (
-                HeaderKind::Angled,
-                bytes.into(),
-                lt.span.merge(rest[gt_idx].span),
-            )
-        }
-        _ => emit_fatal!(dir_span, "`#include` expects \"FILENAME\" or <FILENAME>"),
-    }
-}
-
-#[cfg_attr(
-    unix,
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "returns None on non-Unix for non-UTF-8 paths"
-    )
-)]
-fn bytes_to_path(bytes: &[u8]) -> Option<&Path> {
-    cfg_select! {
-        unix => {
-            use std::os::unix::ffi::OsStrExt as _;
-            Some(Path::new(std::ffi::OsStr::from_bytes(bytes)))
-        }
-        _ => str::from_utf8(bytes).ok().map(Path::new),
-    }
-}
-
-fn join_dir(dir: &Path, rel: &Path) -> PathBuf {
-    if dir.as_os_str().is_empty() || dir == Path::new(".") {
-        rel.to_path_buf()
-    } else {
-        dir.join(rel)
-    }
-}
-
-fn try_open_header(path: &Path, span: Span) -> Option<Lexer> {
-    match Lexer::open(path) {
-        Ok(src) => Some(src),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            None
-        }
-        Err(err) => emit_fatal!(span, "failed to read `{}`: {err}", path.display()),
     }
 }
 
@@ -662,26 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn join_dir_cases() {
-        assert_eq!(
-            join_dir(Path::new(""), Path::new("a.h")),
-            PathBuf::from("a.h")
-        );
-        assert_eq!(
-            join_dir(Path::new("."), Path::new("a.h")),
-            PathBuf::from("a.h")
-        );
-        assert_eq!(
-            join_dir(Path::new("./"), Path::new("a.h")),
-            PathBuf::from("a.h")
-        );
-        assert_eq!(
-            join_dir(Path::new("inc"), Path::new("a.h")),
-            PathBuf::from("inc/a.h")
-        );
-    }
-
-    #[test]
     fn macros_hideset_stringify_and_paste() {
         assert_eq!(pp("#define A B\n#define B A\nA\n"), "A");
         assert_eq!(pp("#define S(x) #x\nS(a  \"b\"  c)\n"), r#""a \"b\" c""#);
@@ -699,5 +629,57 @@ mod tests {
 __LINE__ __FILE__
 ";
         assert_eq!(pp(src), "100 \"virt.c\"");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn weird_header_names() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("badcc_weird_hdr_{}", std::process::id()));
+        let sub = dir.join("a");
+        fs::create_dir_all(&sub).unwrap();
+
+        // File literally named `abc\` (trailing backslash must not escape `"`)
+        fs::write(dir.join(r"abc\"), b"int from_backslash = 1;\n").unwrap();
+        // File at `a/*b.h` (`/*` inside header name must not start a block comment)
+        fs::write(sub.join("*b.h"), b"int from_comment_like = 2;\n").unwrap();
+        // File with a single quote in its name (`'` must not start a char literal)
+        fs::write(dir.join("a'b.h"), b"int from_quote = 3;\n").unwrap();
+
+        let main_path = dir.join("main.c");
+        let src = r#"
+#if __has_include("abc\") && __has_include("a/*b.h") && __has_include("a'b.h")
+#include "abc\"
+#include "a/*b.h"
+#include "a'b.h"
+#endif
+"#;
+        fs::write(&main_path, src).unwrap();
+
+        let mut pp = Preprocessor::new(
+            Lexer::open(&main_path).unwrap(),
+            vec![],
+            TargetOptions::X86_64_LINUX,
+        );
+        let mut out = Vec::new();
+        let mut chunk = Vec::new();
+        let mut first = true;
+        while pp.next_chunk(&mut chunk) {
+            for tok in chunk.drain(..) {
+                if !first && tok.whitespace.is_space() {
+                    out.push(b' ');
+                }
+                first = false;
+                tok.kind.write_bytes(&mut out);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "int from_backslash = 1; int from_comment_like = 2; int from_quote = 3;"
+        );
     }
 }

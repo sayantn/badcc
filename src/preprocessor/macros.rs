@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::iter::{self, zip};
 use std::ops::Index;
+use std::path::Path;
 
 use hashbrown::HashMap;
 use jiff::ZonedDateTime;
@@ -8,6 +9,7 @@ use log::trace;
 
 use super::filestream::TokenSource;
 use super::hideset::{ExpToken, Hideset, HidesetTable};
+use super::include::{self, IncludeCtx};
 use crate::{
     Expansion, Ident, PpNumber, PpToken,
     PpTokenKind::{self, *},
@@ -167,6 +169,8 @@ impl MacroExpansionCtx {
         &self,
         source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
         out: &mut Vec<PpToken>,
+        includes: &IncludeCtx,
+        current_dir: &Path,
     ) {
         let mut temp = Vec::new();
         while let Some(token) = source.next() {
@@ -181,6 +185,14 @@ impl MacroExpansionCtx {
                     } else {
                         PpNumber::ZERO
                     }),
+                    whitespace: token.whitespace,
+                    span: token.span.merge(end_span),
+                });
+            } else if token.kind == Ident(Ident::__HAS_INCLUDE) {
+                let (found, end_span) =
+                    self.eval_has_include(source, token.tok, includes, current_dir);
+                out.push(PpToken {
+                    kind: Number(if found { PpNumber::ONE } else { PpNumber::ZERO }),
                     whitespace: token.whitespace,
                     span: token.span.merge(end_span),
                 });
@@ -448,6 +460,56 @@ impl MacroExpansionCtx {
             }
         }
     }
+
+    fn eval_has_include(
+        &self,
+        source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
+        has_inc_token: PpToken,
+        includes: &IncludeCtx,
+        current_dir: &Path,
+    ) -> (bool, Span) {
+        let Some(lparen) = source.next() else {
+            emit_err!(has_inc_token.span, "expected `(` after `__has_include`");
+            return (false, has_inc_token.span);
+        };
+        if lparen.kind != Punct(LParen) {
+            emit_err!(
+                lparen.span,
+                "expected `(` after `__has_include`, found `{lparen}`"
+            );
+            return (false, lparen.span);
+        }
+
+        let mut raw = Vec::new();
+        let mut depth = 0usize;
+        let rparen_span = loop {
+            let Some(tok) = source.next() else {
+                emit_err!(lparen.span, "missing `)` after `__has_include`");
+                return (false, lparen.span);
+            };
+            match tok.kind {
+                Punct(LParen) => depth += 1,
+                Punct(RParen) if depth == 0 => break tok.span,
+                Punct(RParen) => depth -= 1,
+                _ => {}
+            }
+            raw.push(tok);
+        };
+
+        let mut expanded = Vec::new();
+        crate::abort_on_error(|| {
+            self.expand_tokens(&mut TokenSource::new(raw.into_iter()), &mut expanded);
+        });
+
+        let full_span = has_inc_token.span.merge(rparen_span);
+        let Some((kind, name, _)) =
+            include::parse_expanded_header(&expanded, full_span, "__has_include", true)
+        else {
+            return (false, rparen_span);
+        };
+
+        (includes.has_header(kind, &name, current_dir), rparen_span)
+    }
 }
 
 pub(super) fn is_builtin(name: Ident) -> bool {
@@ -460,6 +522,7 @@ pub(super) fn is_builtin(name: Ident) -> bool {
             | Ident::__STDC__
             | Ident::__COUNTER__
             | Ident::__INCLUDE_LEVEL__
+            | Ident::__HAS_INCLUDE
     )
 }
 
