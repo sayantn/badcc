@@ -1,12 +1,12 @@
-backtrace.h:1:21: error: division by zero in `#if`
-1 | #define INNER(x) (1 / (x))
+backtrace.h:2:21: error: division by zero in `#if`
+2 | #define INNER(x) (1 / (x))
   |                   ~ ^ ~~~
-backtrace.h:2:18: note: in expansion of macro `INNER`
-2 | #define OUTER(x) INNER(x)
+backtrace.h:3:18: note: in expansion of macro `INNER`
+3 | #define OUTER(x) INNER(x)
   |                  ^^^^^^^^
-backtrace.h:3:5: note: in expansion of macro `OUTER`
-3 | #if OUTER(0)
+backtrace.h:4:5: note: in expansion of macro `OUTER`
+4 | #if OUTER(0)
   |     ^^^^^^^^
-backtrace.c:1:1: note: included from here
+backtrace.c:2:1: note: included from here
 
 1 error generated.

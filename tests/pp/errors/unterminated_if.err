@@ -1,5 +1,5 @@
-unterminated_if.c:1:1: error: unterminated `#if`
-1 | #if 1
+unterminated_if.c:2:1: error: unterminated `#if`
+2 | #if 1
   | ^^^
 
 1 error generated.

@@ -1,5 +1,5 @@
-unterminated_comment.c:1:8: error: unterminated block comment
-1 | int x; /* oops
+unterminated_comment.c:2:8: error: unterminated block comment
+2 | int x; /* oops
   |        ^^
 
 1 error generated.

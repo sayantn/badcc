@@ -1,5 +1,11 @@
+int main_lvl_start = 0;
 const char *root_abc = "abc.h";
+int root_abc_lvl = 1;
 const char *foo_def = "foo/def.h";
+int foo_def_lvl = 1;
 const char *foo_abc = "foo/abc.h";
+int foo_abc_lvl = 2;
 int only_once;
 const char *sys_h = "inc/sys.h";
+const char *sys_h = "inc/sys.h";
+int main_lvl_end = 0;

@@ -10,3 +10,5 @@ ok_dead_overflow
 ok_defined_noparen
 ok_escapes
 ok_empty_macro
+ok_elifdef
+ok_elifndef

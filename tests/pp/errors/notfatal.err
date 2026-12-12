@@ -1,50 +1,114 @@
-notfatal.c:1:21: error: pasting `+` and `-` does not give a valid preprocessing token
-1 | #define CAT(a, b) a ## b
+notfatal.c:2:21: error: pasting `+` and `-` does not give a valid preprocessing token
+2 | #define CAT(a, b) a ## b
   |                   ~ ^^ ~
-notfatal.c:5:1: note: in expansion of macro `CAT`
-5 | CAT(+, -)
-  | ^^^^^^^^^
+notfatal.c:12:1: note: in expansion of macro `CAT`
+12 | CAT(+, -)
+   | ^^^^^^^^^
 
-notfatal.c:2:14: error: stringification does not produce a valid string literal
-2 | #define S(x) #x
+notfatal.c:5:14: error: stringification does not produce a valid string literal
+5 | #define S(x) #x
   |              ^^
-notfatal.c:6:1: note: in expansion of macro `S`
-6 | S(\)
-  | ^^^^
+notfatal.c:13:1: note: in expansion of macro `S`
+13 | S(\)
+   | ^^^^
 
-notfatal.c:7:1: error: macro `F` passed 2 arguments, but takes just 1
-7 | F(1, 2)
-  | ^^^^^^^
-notfatal.c:3:9: note: macro `F` defined here
-3 | #define F(x) x
+notfatal.c:14:1: error: macro `F` passed 2 arguments, but takes just 1
+14 | F(1, 2)
+   | ^^^^^^^
+notfatal.c:7:9: note: macro `F` defined here
+7 | #define F(x) x
   |         ^
 
-notfatal.c:8:1: error: #error stop here
-8 | #error stop here
-  | ^^^^^^
+notfatal.c:17:6: error: macro `F` passed 2 arguments, but takes just 1
+17 | XS(\ F(1, 2))
+   |      ^^^^^^^
+notfatal.c:7:9: note: macro `F` defined here
+7 | #define F(x) x
+  |         ^
 
-notfatal.c:9:8: error: macro names must be identifiers
-9 | #undef 123
-  |        ^^^
+notfatal.c:19:6: error: macro `F` passed 2 arguments, but takes just 1
+19 | PAIR(F(1, 2), F(3, 4))
+   |      ^^^^^^^
+notfatal.c:7:9: note: macro `F` defined here
+7 | #define F(x) x
+  |         ^
 
-notfatal.c:10:7: error: `0` after `#line` is not a positive integer
-10 | #line 0
+notfatal.c:19:15: error: macro `F` passed 2 arguments, but takes just 1
+19 | PAIR(F(1, 2), F(3, 4))
+   |               ^^^^^^^
+notfatal.c:7:9: note: macro `F` defined here
+7 | #define F(x) x
+  |         ^
+
+notfatal.c:20:5: error: macro `F` passed 2 arguments, but takes just 1
+20 | DUP(F(1, 2))
+   |     ^^^^^^^
+notfatal.c:7:9: note: macro `F` defined here
+7 | #define F(x) x
+  |         ^
+
+notfatal.c:3:25: error: pasting `+` and `-` does not give a valid preprocessing token
+3 | #define CAT3(a, b, c) a ## b ## c
+  |                       ~ ^^ ~
+notfatal.c:22:1: note: in expansion of macro `CAT3`
+22 | CAT3(+, -, x)
+   | ^^^^^^^^^^^^^
+
+notfatal.c:4:34: error: pasting `+` and `-` does not give a valid preprocessing token
+4 | #define TWO_PASTES(a, b, c, d) a ## b c ## d
+  |                                ~ ^^ ~
+notfatal.c:23:1: note: in expansion of macro `TWO_PASTES`
+23 | TWO_PASTES(+, -, *, /)
+   | ^^^^^^^^^^^^^^^^^^^^^^
+
+notfatal.c:4:41: error: pasting `*` and `/` does not give a valid preprocessing token
+4 | #define TWO_PASTES(a, b, c, d) a ## b c ## d
+  |                                       ~ ^^ ~
+notfatal.c:23:1: note: in expansion of macro `TWO_PASTES`
+23 | TWO_PASTES(+, -, *, /)
+   | ^^^^^^^^^^^^^^^^^^^^^^
+
+notfatal.c:26:1: error: #error stop here
+26 | #error stop here
+   | ^^^^^^
+
+notfatal.c:27:8: error: macro names must be identifiers
+27 | #undef 123
+   |        ^^^
+
+notfatal.c:28:7: error: `0` after `#line` is not a positive integer
+28 | #line 0
    |       ^
 
-notfatal.c:11:1: error: invalid preprocessing directive `#bogus`
-11 | #bogus
+notfatal.c:29:1: error: invalid preprocessing directive `#bogus`
+29 | #bogus
    | ^^^^^^
 
-notfatal.c:12:1: error: `#endif` without `#if`
-12 | #endif
+notfatal.c:30:1: error: `#endif` without `#if`
+30 | #endif
    | ^^^^^^
 
-notfatal.c:13:17: error: newline in string literal
-13 | const char *s = "unterminated
+notfatal.c:31:1: error: `#elifdef` without `#if`
+31 | #elifdef F
+   | ^^^^^^^^
+
+notfatal.c:32:1: error: `#elifndef` without `#if`
+32 | #elifndef F
+   | ^^^^^^^^^
+
+notfatal.c:35:17: error: newline in string literal
+35 | const char *s = "unterminated
    |                 ^^^^^^^^^^^^^
 
-notfatal.c:16:20: warning: `__VA_ARGS__` can only appear in the expansion of a C99 variadic macro
-16 | #define WARN_VA(x) __VA_ARGS__
+notfatal.c:40:1: error: macro `VREQ` requires at least 2 arguments, but only 1 given
+40 | VREQ(1)
+   | ^^^^^^^
+notfatal.c:39:9: note: macro `VREQ` defined here
+39 | #define VREQ(a, b, ...) a b __VA_ARGS__
+   |         ^^^^
+
+notfatal.c:41:20: warning: `__VA_ARGS__` can only appear in the expansion of a C99 variadic macro
+41 | #define WARN_VA(x) __VA_ARGS__
    |                    ^^^^^^^^^^^
 
-1 warning and 9 errors generated.
+1 warning and 19 errors generated.
