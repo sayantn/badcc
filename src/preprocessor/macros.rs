@@ -342,8 +342,8 @@ impl MacroExpansionCtx {
                 out.push(ExpToken::from(token));
                 true
             }
-            MacroToken::VaComma(mut token, idx) => {
-                if !raw_args[idx].is_empty() {
+            MacroToken::VaComma(mut token) => {
+                if !raw_args.va_omitted {
                     token.span = token.span.with_parent(exp_frame.get());
                     out.push(ExpToken::from(token));
                 }
@@ -552,13 +552,13 @@ enum MacroToken {
     RawParam(MacroParam),              // parameter adjacent to `##` (unexpanded)
     Stringify(MacroParam, Whitespace), // `#param`
     Paste(Whitespace, Span),           // `##`
-    VaComma(PpToken, usize),           // `,` in `, ## __VA_ARGS__`
+    VaComma(PpToken),                  // `,` in `, ## __VA_ARGS__`
 }
 
 impl MacroToken {
     fn whitespace(self) -> Whitespace {
         match self {
-            Self::Token(tok) | Self::VaComma(tok, _) => tok.whitespace,
+            Self::Token(tok) | Self::VaComma(tok) => tok.whitespace,
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.whitespace,
             Self::Paste(whitespace, _) => whitespace,
         }
@@ -566,7 +566,7 @@ impl MacroToken {
 
     fn span(self) -> Span {
         match self {
-            Self::Token(tok) | Self::VaComma(tok, _) => tok.span,
+            Self::Token(tok) | Self::VaComma(tok) => tok.span,
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.span,
             Self::Paste(_, span) => span,
         }
@@ -583,9 +583,7 @@ impl MacroToken {
                 a.idx == b.idx
             }
             (Self::Stringify(a, wsa), Self::Stringify(b, wsb)) => a.idx == b.idx && wsa == wsb,
-            (Self::Paste(_, _), Self::Paste(_, _)) | (Self::VaComma(_, _), Self::VaComma(_, _)) => {
-                true
-            }
+            (Self::Paste(_, _), Self::Paste(_, _)) | (Self::VaComma(_), Self::VaComma(_)) => true,
             _ => false,
         }
     }
@@ -595,6 +593,7 @@ impl MacroToken {
 struct MacroArgs {
     tokens: Vec<ExpToken>,
     offsets: Vec<usize>,
+    va_omitted: bool,
 }
 
 impl MacroArgs {
@@ -615,7 +614,42 @@ impl MacroArgs {
         lparen_span: Span,
         params: &MacroParams,
     ) -> Option<(Self, Hideset)> {
-        let (mut args, rparen) = parse_args(source, lparen_span, params);
+        let mut parens_depth = 0;
+        let mut args = Self {
+            tokens: Vec::new(),
+            offsets: vec![0],
+            va_omitted: false,
+        };
+
+        let rparen = loop {
+            let Some(mut token) = source.next() else {
+                emit_fatal!(lparen_span, "unterminated macro invocation")
+            };
+
+            match token.kind {
+                Punct(LParen) => parens_depth += 1,
+                Punct(RParen) => {
+                    if parens_depth > 0 {
+                        parens_depth -= 1;
+                    } else {
+                        args.offsets.push(args.tokens.len());
+                        break token;
+                    }
+                }
+                Punct(Comma)
+                    if parens_depth == 0
+                        && (!params.variadic || args.offsets.len() <= params.names.len()) =>
+                {
+                    args.offsets.push(args.tokens.len());
+                    continue;
+                }
+                _ => {}
+            }
+
+            token.whitespace &= Whitespace::Space;
+            args.tokens.push(token);
+        };
+
         *invoc_span = invoc_span.merge(rparen.span);
 
         if !params.variadic && params.names.is_empty() && args.len() == 1 && args[0].is_empty() {
@@ -624,8 +658,12 @@ impl MacroArgs {
         if !check_arity(name, macro_.span, *invoc_span, params, args.len()) {
             return None;
         }
-        if params.variadic && args.len() == params.names.len() {
-            args.offsets.push(args.tokens.len());
+        if params.variadic {
+            args.va_omitted = args.len() == params.names.len()
+                || (params.names.is_empty() && args.len() == 1 && args[0].is_empty());
+            if args.len() == params.names.len() {
+                args.offsets.push(args.tokens.len());
+            }
         }
 
         Some((args, rparen.hideset))
@@ -810,7 +848,7 @@ fn parse_macro_body(
                     let comma = *comma;
                     body.pop();
                     body.pop();
-                    body.push(MacroToken::VaComma(comma, idx));
+                    body.push(MacroToken::VaComma(comma));
                     body.push(MacroToken::Param(arg));
                 } else if matches!(body.last(), Some(MacroToken::Paste(_, _))) {
                     body.push(MacroToken::RawParam(arg));
@@ -838,47 +876,6 @@ fn parse_macro_body(
     }
 
     body.into_boxed_slice()
-}
-
-fn parse_args(
-    iter: &mut impl Iterator<Item = ExpToken>,
-    lparen_span: Span,
-    params: &MacroParams,
-) -> (MacroArgs, ExpToken) {
-    let mut parens_depth = 0;
-    let mut args = MacroArgs {
-        tokens: Vec::new(),
-        offsets: vec![0],
-    };
-
-    loop {
-        let Some(mut token) = iter.next() else {
-            emit_fatal!(lparen_span, "unterminated macro invocation")
-        };
-
-        match token.kind {
-            Punct(LParen) => parens_depth += 1,
-            Punct(RParen) => {
-                if parens_depth > 0 {
-                    parens_depth -= 1;
-                } else {
-                    args.offsets.push(args.tokens.len());
-                    return (args, token);
-                }
-            }
-            Punct(Comma)
-                if parens_depth == 0
-                    && (!params.variadic || args.offsets.len() <= params.names.len()) =>
-            {
-                args.offsets.push(args.tokens.len());
-                continue;
-            }
-            _ => {}
-        }
-
-        token.whitespace &= Whitespace::Space;
-        args.tokens.push(token);
-    }
 }
 
 fn check_arity(name: Ident, def_span: Span, span: Span, params: &MacroParams, got: usize) -> bool {
