@@ -4,6 +4,7 @@ mod span;
 
 mod int;
 mod intern;
+mod literal;
 pub mod preprocessor;
 mod punct;
 mod target;
