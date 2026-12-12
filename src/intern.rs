@@ -197,6 +197,8 @@ preintern! {
         IFDEF    => "ifdef",
         IFNDEF   => "ifndef",
         ELIF     => "elif",
+        ELIFDEF  => "elifdef",
+        ELIFNDEF => "elifndef",
         ENDIF    => "endif",
         INCLUDE  => "include",
         DEFINE   => "define",

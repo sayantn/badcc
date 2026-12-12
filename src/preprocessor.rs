@@ -120,7 +120,7 @@ impl Preprocessor {
             Ident::IFDEF => self.handle_ifdef(dir_span, false),
             Ident::IFNDEF => self.handle_ifdef(dir_span, true),
             Ident::IF => self.handle_if(dir_span),
-            Ident::ELIF => self.handle_elif(dir_span),
+            Ident::ELIF | Ident::ELIFDEF | Ident::ELIFNDEF => self.handle_elif(dir_span, name),
             Ident::ELSE => self.handle_else(dir_span),
             Ident::ENDIF => self.handle_endif(dir_span),
             Ident::INCLUDE => self.handle_include(dir_span),
@@ -195,6 +195,11 @@ impl Preprocessor {
 
     fn handle_ifdef(&mut self, dir_span: Span, invert: bool) {
         let dir_name = if invert { Ident::IFNDEF } else { Ident::IFDEF };
+        let cond = self.eval_ifdef_line(dir_span, dir_name, invert);
+        self.push_cond(dir_span, cond);
+    }
+
+    fn eval_ifdef_line(&mut self, dir_span: Span, dir_name: Ident, invert: bool) -> bool {
         let Some(name_tok) = self.source.inner_mut().next_in_line() else {
             emit_fatal!(dir_span, "no macro name given in `#{dir_name}` directive");
         };
@@ -205,8 +210,7 @@ impl Preprocessor {
 
         let cond = self.ctx.is_defined(name) ^ invert;
         debug!("#{dir_name} {name} -> {cond}");
-
-        self.push_cond(dir_span, cond);
+        cond
     }
 
     fn handle_if(&mut self, dir_span: Span) {
@@ -216,17 +220,17 @@ impl Preprocessor {
         self.push_cond(dir_span, cond);
     }
 
-    fn handle_elif(&mut self, dir_span: Span) {
+    fn handle_elif(&mut self, dir_span: Span, dir_name: Ident) {
         let Some(frame) = self
             .cond_stack
             .last()
             .filter(|frame| frame.depth == self.source.inner().depth())
         else {
-            emit_err!(dir_span, "`#elif` without `#if`");
+            emit_err!(dir_span, "`#{dir_name}` without `#if`");
             return;
         };
         if frame.seen_else {
-            emit_fatal!(dir_span, "`#elif` after `#else`");
+            emit_fatal!(dir_span, "`#{dir_name}` after `#else`");
         }
         // Active code guarantees an earlier branch was already taken.
         debug_assert!(frame.branch_taken);
@@ -332,18 +336,26 @@ impl Preprocessor {
                         return;
                     }
                 }
-                Ident::ELIF if nest == 0 => {
+                Ident::ELIF | Ident::ELIFDEF | Ident::ELIFNDEF if nest == 0 => {
                     let (seen_else, branch_taken) = {
                         let frame = self.cond_stack.last().unwrap();
                         (frame.seen_else, frame.branch_taken)
                     };
                     if seen_else {
-                        emit_fatal!(dir_span, "`#elif` after `#else`");
+                        emit_fatal!(dir_span, "`#{name}` after `#else`");
                     }
-                    if !branch_taken && self.eval_if_line(dir_span) {
-                        debug!("#elif -> taking branch");
-                        self.cond_stack.last_mut().unwrap().branch_taken = true;
-                        return;
+                    if !branch_taken {
+                        let cond = match name {
+                            Ident::ELIF => self.eval_if_line(dir_span),
+                            Ident::ELIFDEF => self.eval_ifdef_line(dir_span, name, false),
+                            Ident::ELIFNDEF => self.eval_ifdef_line(dir_span, name, true),
+                            _ => unreachable!(),
+                        };
+                        if cond {
+                            debug!("#{name} -> taking branch");
+                            self.cond_stack.last_mut().unwrap().branch_taken = true;
+                            return;
+                        }
                     }
                 }
                 _ => {}
