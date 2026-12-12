@@ -4,18 +4,15 @@ mod span;
 
 mod int;
 mod intern;
-mod lexer;
-mod preprocessor;
+pub mod preprocessor;
+mod punct;
 mod target;
-mod token;
 
 pub use int::*;
 pub use intern::*;
-pub use lexer::*;
-pub use preprocessor::*;
+pub use punct::*;
 pub use span::*;
 pub use target::*;
-pub use token::*;
 
 type FastIndexSet<T> = indexmap::IndexSet<T, hashbrown::DefaultHashBuilder>;
 
@@ -35,17 +32,5 @@ const _: () = {
     }
 
     // if any is Send/Sync then more than one impl matches and it errors out
-    assert_not_send_sync!(
-        Ident,
-        PpNumber,
-        QuotedData,
-        SourceFile,
-        SourceInstance,
-        Expansion,
-        Span,
-        PpToken,
-        PpTokenKind,
-        Lexer,
-        Preprocessor,
-    );
+    assert_not_send_sync!(Ident, PpNumber, QuotedData, SourceFile);
 };

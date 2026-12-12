@@ -7,15 +7,13 @@ use hashbrown::HashMap;
 use jiff::ZonedDateTime;
 use log::trace;
 
-use super::filestream::TokenSource;
-use super::hideset::{ExpToken, Hideset, HidesetTable};
-use super::include::{self, IncludeCtx};
-use crate::{
-    Expansion, Ident, PpNumber, PpToken,
+use super::hideset::{Hideset, HidesetTable};
+use super::{
+    ExpToken, IncludeCtx, PpToken,
     PpTokenKind::{self, *},
-    Punct::*,
-    QuotedData, QuotedKind, Span, Spanned, Whitespace,
+    QuotedKind, TokenSource, Whitespace, include,
 };
+use crate::{Expansion, Ident, PpNumber, Punct::*, QuotedData, Span, Spanned};
 
 #[derive(Debug, Clone)]
 pub(super) struct Macro {

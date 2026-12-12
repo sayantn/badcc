@@ -1,10 +1,8 @@
 use std::io;
 use std::path::Path;
 
-use crate::{
-    Edit, HeaderKind, Ident, PpNumber, PpToken, PpTokenKind, QuotedData, QuotedKind,
-    SourceInstance, Span, Whitespace,
-};
+use super::{HeaderKind, PpToken, PpTokenKind, QuotedKind, Whitespace};
+use crate::{Edit, Ident, PpNumber, QuotedData, SourceInstance, Span};
 
 pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>) {
     let mut logical = Vec::new();
@@ -264,7 +262,7 @@ impl Lexer {
         self.lex(whitespace)
     }
 
-    pub(crate) fn last_line_end_phys(&mut self) -> usize {
+    pub(super) fn last_line_end_phys(&mut self) -> usize {
         if self.at_bol && self.offset > 0 && self.bytes[self.offset - 1] == b'\n' {
             let nl = self.offset - 1;
             self.advance_edits_while(|e| e.logical_offset <= nl);

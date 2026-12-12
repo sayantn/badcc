@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
 
-use crate::{HeaderKind, Lexer, PpToken, PpTokenKind, Punct, QuotedKind, SourceFile, Span};
+use super::{HeaderKind, Lexer, PpToken, PpTokenKind, QuotedKind};
+use crate::{Punct, SourceFile, Span};
 
 #[derive(Debug)]
 pub(super) struct IncludeCtx {

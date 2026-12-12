@@ -13,7 +13,7 @@ use std::{debug_assert_matches, fs, iter, process, ptr};
 
 use hashbrown::HashSet;
 
-use crate::{Ident, QuotedData, lexer};
+use crate::{Ident, QuotedData};
 use diag::Level;
 
 #[derive(Debug, Clone, Copy)]
@@ -237,7 +237,7 @@ fn alloc_file(path: Box<Path>, mut bytes: Vec<u8>) -> SourceFile {
         "source file exceeds 4GiB limit"
     );
 
-    let (logical, edits) = lexer::preprocess_phase12(&bytes);
+    let (logical, edits) = crate::preprocessor::preprocess_phase12(&bytes);
 
     SourceFile(Box::leak(Box::new(SourceFileData {
         path,

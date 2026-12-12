@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{env, fs};
 
-use badcc::{Lexer, PpTokenKind};
+use badcc::preprocessor::{Lexer, PpTokenKind};
 use libtest_mimic::{Arguments, Failed, Trial};
 
 fn main() {

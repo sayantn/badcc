@@ -1,7 +1,7 @@
 use std::iter::FusedIterator;
 
-use super::hideset::ExpToken;
-use crate::{Expansion, HeaderKind, Lexer, PpToken, Span, Whitespace};
+use super::{ExpToken, HeaderKind, Lexer, PpToken, Whitespace};
+use crate::{Expansion, Span};
 
 #[derive(Debug)]
 pub(super) struct FileStream {

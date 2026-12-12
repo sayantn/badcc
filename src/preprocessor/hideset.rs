@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 use std::fmt::{self, Display, Formatter};
 use std::ops::{Deref, DerefMut};
 
-use crate::{FastIndexSet, Ident, PpToken};
+use super::PpToken;
+use crate::{FastIndexSet, Ident};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(super) struct Hideset(usize);

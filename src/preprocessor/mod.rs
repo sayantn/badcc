@@ -2,7 +2,9 @@ mod consts;
 mod filestream;
 mod hideset;
 mod include;
+mod lexer;
 mod macros;
+mod token;
 
 use std::fmt::Write as _;
 use std::num::IntErrorKind;
@@ -11,14 +13,14 @@ use std::path::PathBuf;
 use hashbrown::hash_map::Entry;
 use log::debug;
 
-use crate::{
-    Ident, Lexer, PpNumber, PpToken, PpTokenKind, Punct, QuotedKind, Span, TargetOptions,
-    Whitespace,
-};
+use crate::{Ident, PpNumber, Punct, Span, TargetOptions};
 use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
 use include::IncludeCtx;
 use macros::{Macro, MacroExpansionCtx};
+
+pub use lexer::*;
+pub use token::*;
 
 #[derive(Debug, Clone, Copy)]
 struct CondFrame {
@@ -31,7 +33,7 @@ struct CondFrame {
 #[derive(Debug)]
 pub struct Preprocessor {
     source: TokenSource<FileStream>,
-    ctx: MacroExpansionCtx,
+    macros: MacroExpansionCtx,
     cond_stack: Vec<CondFrame>,
     includes: IncludeCtx,
     target: TargetOptions,
@@ -43,7 +45,7 @@ impl Preprocessor {
     pub fn new(root: Lexer, include_dirs: Vec<PathBuf>, target: TargetOptions) -> Self {
         Self {
             source: TokenSource::new(FileStream::new(root)),
-            ctx: MacroExpansionCtx::new(),
+            macros: MacroExpansionCtx::new(),
             cond_stack: Vec::new(),
             includes: IncludeCtx::new(include_dirs),
             target,
@@ -80,7 +82,7 @@ impl Preprocessor {
             }
 
             if let Some(emitted) =
-                self.ctx
+                self.macros
                     .try_expand_token(&mut self.source, token, &mut self.temp)
             {
                 out.push(emitted.tok);
@@ -89,7 +91,7 @@ impl Preprocessor {
 
             while let Some(token) = self.source.pop_macro_token() {
                 if let Some(emitted) =
-                    self.ctx
+                    self.macros
                         .try_expand_token(&mut self.source, token, &mut self.temp)
                 {
                     out.push(emitted.tok);
@@ -153,7 +155,7 @@ impl Preprocessor {
 
         debug!("define `{name}`");
 
-        match self.ctx.macros.entry(name) {
+        match self.macros.macros.entry(name) {
             Entry::Vacant(slot) => {
                 slot.insert(macro_);
             }
@@ -186,7 +188,7 @@ impl Preprocessor {
         }
         debug!("undef `{name}`");
 
-        self.ctx.macros.remove(&name);
+        self.macros.macros.remove(&name);
         self.warn_trailing_tokens("undef");
     }
 
@@ -205,7 +207,7 @@ impl Preprocessor {
         };
         self.warn_trailing_tokens(dir_name.as_str());
 
-        let cond = self.ctx.is_defined(name) ^ invert;
+        let cond = self.macros.is_defined(name) ^ invert;
         debug!("#{dir_name} {name} -> {cond}");
         cond
     }
@@ -341,7 +343,7 @@ impl Preprocessor {
 
         let mut expr_tokens = Vec::new();
         crate::abort_on_error(|| {
-            self.ctx.expand_if_tokens(
+            self.macros.expand_if_tokens(
                 &mut TokenSource::new(raw_tokens.into_iter()),
                 &mut expr_tokens,
                 &self.includes,
@@ -431,7 +433,7 @@ impl Preprocessor {
             } else {
                 let mut tokens = Vec::new();
                 crate::abort_on_error(|| {
-                    self.ctx.expand_tokens(
+                    self.macros.expand_tokens(
                         &mut TokenSource::new(self.source.inner_mut().in_line()),
                         &mut tokens,
                     );
@@ -507,7 +509,7 @@ impl Preprocessor {
     fn handle_line(&mut self, dir_span: Span) {
         let mut tokens = Vec::new();
         let ((), errored) = crate::check_errors(|| {
-            self.ctx.expand_tokens(
+            self.macros.expand_tokens(
                 &mut TokenSource::new(self.source.inner_mut().in_line()),
                 &mut tokens,
             );

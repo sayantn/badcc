@@ -1,9 +1,7 @@
 use std::iter::Peekable;
 
-use crate::{
-    DivError, PpToken, PpTokenKind, Punct, QuotedKind, Size, Span, Spanned, TargetInt,
-    TargetOptions, TypeLayout,
-};
+use super::{PpToken, PpTokenKind, QuotedKind};
+use crate::{DivError, Punct, Size, Span, Spanned, TargetInt, TargetOptions, TypeLayout};
 
 #[derive(Clone, Copy)]
 enum Value {
@@ -35,7 +33,7 @@ impl Value {
     }
 }
 
-pub(crate) fn parse(
+pub(super) fn parse(
     tokens: impl IntoIterator<Item = PpToken>,
     span: Span,
     target: TargetOptions,
@@ -775,7 +773,7 @@ fn process(op: BinaryOp, op_span: Span, lhs: Value, rhs: Value, eval: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Lexer;
+    use crate::preprocessor::Lexer;
 
     fn eval_bytes(expr: &[u8], target: TargetOptions) -> Option<bool> {
         let mut src = expr.to_vec();
