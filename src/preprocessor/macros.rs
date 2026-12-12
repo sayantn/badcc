@@ -340,13 +340,6 @@ impl MacroExpansionCtx {
                 out.push(ExpToken::from(token));
                 true
             }
-            MacroToken::VaComma(mut token) => {
-                if !raw_args.va_omitted {
-                    token.span = token.span.with_parent(exp_frame.get());
-                    out.push(ExpToken::from(token));
-                }
-                true
-            }
             MacroToken::RawParam(arg) => {
                 out.extend_from_slice(&raw_args[arg.idx]);
                 true
@@ -558,13 +551,12 @@ enum MacroToken {
     RawParam(MacroParam),              // parameter adjacent to `##` (unexpanded)
     Stringify(MacroParam, Whitespace), // `#param`
     Paste(Whitespace, Span),           // `##`
-    VaComma(PpToken),                  // `,` in `, ## __VA_ARGS__`
 }
 
 impl MacroToken {
     fn whitespace(self) -> Whitespace {
         match self {
-            Self::Token(tok) | Self::VaComma(tok) => tok.whitespace,
+            Self::Token(tok) => tok.whitespace,
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.whitespace,
             Self::Paste(whitespace, _) => whitespace,
         }
@@ -572,7 +564,7 @@ impl MacroToken {
 
     fn span(self) -> Span {
         match self {
-            Self::Token(tok) | Self::VaComma(tok) => tok.span,
+            Self::Token(tok) => tok.span,
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.span,
             Self::Paste(_, span) => span,
         }
@@ -589,7 +581,7 @@ impl MacroToken {
                 a.idx == b.idx
             }
             (Self::Stringify(a, wsa), Self::Stringify(b, wsb)) => a.idx == b.idx && wsa == wsb,
-            (Self::Paste(_, _), Self::Paste(_, _)) | (Self::VaComma(_), Self::VaComma(_)) => true,
+            (Self::Paste(_, _), Self::Paste(_, _)) => true,
             _ => false,
         }
     }
@@ -599,7 +591,6 @@ impl MacroToken {
 struct MacroArgs {
     tokens: Vec<ExpToken>,
     offsets: Vec<usize>,
-    va_omitted: bool,
 }
 
 impl MacroArgs {
@@ -624,7 +615,6 @@ impl MacroArgs {
         let mut args = Self {
             tokens: Vec::new(),
             offsets: vec![0],
-            va_omitted: false,
         };
 
         let rparen = loop {
@@ -664,12 +654,8 @@ impl MacroArgs {
         if !check_arity(name, macro_.span, *invoc_span, params, args.len()) {
             return None;
         }
-        if params.variadic {
-            args.va_omitted = args.len() == params.names.len()
-                || (params.names.is_empty() && args.len() == 1 && args[0].is_empty());
-            if args.len() == params.names.len() {
-                args.offsets.push(args.tokens.len());
-            }
+        if params.variadic && args.len() == params.names.len() {
+            args.offsets.push(args.tokens.len());
         }
 
         Some((args, rparen.hideset))
@@ -845,18 +831,7 @@ fn parse_macro_body(
                     whitespace: token.whitespace,
                     span: token.span,
                 };
-                if token.kind == Ident(Ident::__VA_ARGS__)
-                    && let [rest @ .., MacroToken::Token(comma), MacroToken::Paste(_, _)] =
-                        body.as_slice()
-                    && comma.kind == Punct(Comma)
-                    && !matches!(rest.last(), Some(MacroToken::Paste(_, _)))
-                {
-                    let comma = *comma;
-                    body.pop();
-                    body.pop();
-                    body.push(MacroToken::VaComma(comma));
-                    body.push(MacroToken::Param(arg));
-                } else if matches!(body.last(), Some(MacroToken::Paste(_, _))) {
+                if matches!(body.last(), Some(MacroToken::Paste(_, _))) {
                     body.push(MacroToken::RawParam(arg));
                 } else {
                     body.push(MacroToken::Param(arg));

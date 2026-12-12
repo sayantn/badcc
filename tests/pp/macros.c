@@ -59,22 +59,10 @@ VA(1)
 VA(1, 2, 3)
 VA((1, 2), 3)
 
-// GNU `, ## __VA_ARGS__` elides the comma only when __VA_ARGS__ is omitted,
-// not when an explicit empty argument is passed (`LOG("hi",)`)
-#define LOG(fmt, ...) printf(fmt, ##__VA_ARGS__)
-LOG("hi")
-LOG("hi",)
-LOG("hi", Z(), 2)
-
 // Forwarding __VA_ARGS__ through a wrapper macro (always passes an explicit comma)
-#define LOG2(fmt, ...) LOG(fmt, __VA_ARGS__)
-LOG2("hi")
-LOG2("hi", 1, 2)
-
-// `, ## __VA_ARGS__` with no named parameters
-#define ONLY_VA(...) fn(, ##__VA_ARGS__)
-ONLY_VA()
-ONLY_VA(1, 2)
+#define LOG(fmt, ...) printf(fmt, __VA_ARGS__)
+LOG("hi")
+LOG("hi", 1, 2)
 
 // Stringifying __VA_ARGS__
 #define VSTR(...) #__VA_ARGS__
