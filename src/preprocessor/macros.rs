@@ -47,7 +47,9 @@ impl Macro {
             emit_warn!(span, "missing whitespace after the macro name");
         }
 
-        let body = parse_macro_body(&mut iter::once(next_token).chain(stream), None);
+        let body = crate::abort_on_error(|| {
+            parse_macro_body(&mut iter::once(next_token).chain(stream), None)
+        });
 
         Self {
             params: None,
@@ -173,7 +175,6 @@ impl MacroExpansionCtx {
             };
             if token.kind == Ident(Ident::DEFINED) {
                 let (is_defined, end_span) = self.eval_defined(source, token.tok);
-
                 out.push(PpToken {
                     kind: Number(if is_defined {
                         PpNumber::ONE
@@ -211,7 +212,8 @@ impl MacroExpansionCtx {
         }
 
         let mut exp_frame = LazyFrame::new(name, call_tok.span);
-        let mut expanded_args = vec![None; raw_args.len()];
+        let mut expanded_args: Vec<Option<ExpandedArg>> = vec![None; raw_args.len()];
+        let mut poisoned = false;
 
         let mut i = 0;
         let mut pending_ws = Whitespace::None;
@@ -223,9 +225,12 @@ impl MacroExpansionCtx {
             i += 1;
 
             let mut lhs_body_span = first_op.span();
+            let mut chain_poisoned = false;
 
-            self.push_operand(first_op, &mut exp_frame, raw_args, &mut expanded_args, out);
-            if out.len() > chain_start {
+            if !self.push_operand(first_op, &mut exp_frame, raw_args, &mut expanded_args, out) {
+                poisoned = true;
+                chain_poisoned = true;
+            } else if out.len() > chain_start {
                 out[chain_start].whitespace = first_ws;
             }
 
@@ -236,9 +241,13 @@ impl MacroExpansionCtx {
                 i += 1;
 
                 let rhs_start = out.len();
-                self.push_operand(rhs_op, &mut exp_frame, raw_args, &mut expanded_args, out);
+                if !self.push_operand(rhs_op, &mut exp_frame, raw_args, &mut expanded_args, out) {
+                    poisoned = true;
+                    chain_poisoned = true;
+                    continue;
+                }
 
-                if out.len() == rhs_start {
+                if chain_poisoned || out.len() == rhs_start {
                     continue;
                 }
 
@@ -257,6 +266,9 @@ impl MacroExpansionCtx {
                     if let Some(pasted) = paste_tokens(lhs, rhs, span, secondary) {
                         out[rhs_start - 1] = pasted;
                         out.remove(rhs_start);
+                    } else {
+                        poisoned = true;
+                        chain_poisoned = true;
                     }
                     lhs_body_span = lhs_body_span.merge(rhs_op.span());
                 }
@@ -265,6 +277,11 @@ impl MacroExpansionCtx {
             if out.len() == chain_start {
                 pending_ws = first_ws & Whitespace::Space;
             }
+        }
+
+        if poisoned {
+            out.clear();
+            return;
         }
 
         if out.is_empty() {
@@ -304,40 +321,56 @@ impl MacroExpansionCtx {
         op: MacroToken,
         exp_frame: &mut LazyFrame,
         raw_args: &MacroArgs,
-        expanded_args: &mut [Option<Vec<ExpToken>>],
+        expanded_args: &mut [Option<ExpandedArg>],
         out: &mut Vec<ExpToken>,
-    ) {
+    ) -> bool {
         match op {
             MacroToken::Token(mut token) => {
                 token.span = token.span.with_parent(exp_frame.get());
                 out.push(ExpToken::from(token));
+                true
             }
             MacroToken::VaComma(mut token, idx) => {
                 if !raw_args[idx].is_empty() {
                     token.span = token.span.with_parent(exp_frame.get());
                     out.push(ExpToken::from(token));
                 }
+                true
             }
             MacroToken::RawParam(arg) => {
                 out.extend_from_slice(&raw_args[arg.idx]);
+                true
             }
             MacroToken::Param(arg) => {
                 let raw = &raw_args[arg.idx];
                 if raw.is_empty() {
-                    return;
+                    return true;
                 }
                 let expanded = expanded_args[arg.idx].get_or_insert_with(|| {
-                    let mut src = TokenSource::new(raw.iter().copied());
-                    let mut buf = Vec::new();
-                    let mut temp = Vec::new();
-                    while let Some(tok) = src.next() {
-                        if let Some(tok) = self.try_expand_token(&mut src, tok, &mut temp) {
-                            buf.push(tok);
+                    let (buf, errored) = crate::check_errors(|| {
+                        let mut src = TokenSource::new(raw.iter().copied());
+                        let mut buf = Vec::new();
+                        let mut temp = Vec::new();
+                        while let Some(tok) = src.next() {
+                            if let Some(tok) = self.try_expand_token(&mut src, tok, &mut temp) {
+                                buf.push(tok);
+                            }
                         }
+                        buf
+                    });
+                    if errored {
+                        ExpandedArg::Poison
+                    } else {
+                        ExpandedArg::Ok(buf)
                     }
-                    buf
                 });
-                out.extend_from_slice(expanded);
+                match expanded {
+                    ExpandedArg::Ok(tokens) => {
+                        out.extend_from_slice(tokens);
+                        true
+                    }
+                    ExpandedArg::Poison => false,
+                }
             }
             MacroToken::Stringify(arg, _) => {
                 let raw = &raw_args[arg.idx];
@@ -347,7 +380,12 @@ impl MacroExpansionCtx {
                     [first, .., last] => Some(first.span.merge(last.span)),
                 };
                 let span = arg.span.enter_stringify(arg_span, exp_frame.get());
-                out.push(stringify_tokens(raw, span));
+                if let Some(tok) = stringify_tokens(raw, span) {
+                    out.push(tok);
+                    true
+                } else {
+                    false
+                }
             }
             MacroToken::Paste(_, _) => unreachable!(),
         }
@@ -365,7 +403,7 @@ impl MacroExpansionCtx {
                 self.counter.set(n.wrapping_add(1));
                 Number(PpNumber::intern(&n.to_string()))
             }
-            Ident::__INCLUDE_DEPTH__ => Number(PpNumber::intern(&self.include_level.to_string())),
+            Ident::__INCLUDE_LEVEL__ => Number(PpNumber::intern(&self.include_level.to_string())),
             _ => return None,
         })
     }
@@ -429,6 +467,12 @@ pub(super) fn is_builtin(name: Ident) -> bool {
 struct MacroParams {
     names: Box<[Ident]>,
     variadic: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ExpandedArg {
+    Ok(Vec<ExpToken>),
+    Poison,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -817,7 +861,7 @@ fn check_arity(name: Ident, def_span: Span, span: Span, params: &MacroParams, go
     false
 }
 
-fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
+fn stringify_tokens(tokens: &[ExpToken], span: Span) -> Option<ExpToken> {
     let mut bytes = Vec::new();
 
     let mut first = true;
@@ -846,24 +890,22 @@ fn stringify_tokens(tokens: &[ExpToken], span: Span) -> ExpToken {
         }
     }
 
-    let data = if is_valid_string_body(&bytes) {
-        QuotedData::intern(&bytes)
-    } else {
+    if !is_valid_string_body(&bytes) {
         emit_err!(
             span,
             "stringification does not produce a valid string literal"
         );
-        QuotedData::EMPTY
-    };
+        return None;
+    }
 
-    ExpToken {
+    Some(ExpToken {
         tok: PpToken {
-            kind: Quoted(QuotedKind::String, data),
+            kind: Quoted(QuotedKind::String, QuotedData::intern(&bytes)),
             whitespace: Whitespace::None,
             span,
         },
         hideset: Hideset::EMPTY,
-    }
+    })
 }
 
 fn is_valid_string_body(bytes: &[u8]) -> bool {
