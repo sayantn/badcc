@@ -69,9 +69,12 @@ impl Preprocessor {
                 return false;
             };
 
+            let depth = self.source.inner().depth();
+            self.ctx.include_level = depth;
+
             // Catch `#if 1` left open at EOF of an `#include`d header.
             if let Some(top) = self.cond_stack.last()
-                && self.source.inner().depth() < top.depth
+                && depth < top.depth
             {
                 emit_fatal!(top.span, "unterminated `#if`");
             }

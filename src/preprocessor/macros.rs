@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::iter::{self, zip};
 use std::ops::Index;
 
@@ -8,12 +8,11 @@ use log::trace;
 
 use super::filestream::TokenSource;
 use super::hideset::{ExpToken, Hideset, HidesetTable};
-use crate::Spanned;
 use crate::{
     Expansion, Ident, PpNumber, PpToken,
     PpTokenKind::{self, *},
     Punct::*,
-    QuotedData, QuotedKind, Span, Whitespace,
+    QuotedData, QuotedKind, Span, Spanned, Whitespace,
 };
 
 #[derive(Debug, Clone)]
@@ -69,7 +68,9 @@ impl Macro {
 #[derive(Debug)]
 pub(super) struct MacroExpansionCtx {
     pub(super) macros: HashMap<Ident, Macro>,
+    pub(super) include_level: usize,
     hidesets: RefCell<HidesetTable>,
+    counter: Cell<u32>,
     date: QuotedData,
     time: QuotedData,
 }
@@ -79,7 +80,9 @@ impl MacroExpansionCtx {
         let now = ZonedDateTime::now();
         Self {
             macros: HashMap::new(),
+            include_level: 0,
             hidesets: RefCell::new(HidesetTable::new()),
+            counter: Cell::new(0),
             date: QuotedData::intern(now.strftime("%b %e %Y").to_string().as_bytes()),
             time: QuotedData::intern(now.strftime("%H:%M:%S").to_string().as_bytes()),
         }
@@ -357,6 +360,12 @@ impl MacroExpansionCtx {
             Ident::__DATE__ => Quoted(QuotedKind::String, self.date),
             Ident::__TIME__ => Quoted(QuotedKind::String, self.time),
             Ident::__STDC__ => Number(PpNumber::ONE),
+            Ident::__COUNTER__ => {
+                let n = self.counter.get();
+                self.counter.set(n.wrapping_add(1));
+                Number(PpNumber::intern(&n.to_string()))
+            }
+            Ident::__INCLUDE_DEPTH__ => Number(PpNumber::intern(&self.include_level.to_string())),
             _ => return None,
         })
     }
@@ -406,7 +415,13 @@ impl MacroExpansionCtx {
 pub(super) fn is_builtin(name: Ident) -> bool {
     matches!(
         name,
-        Ident::__LINE__ | Ident::__FILE__ | Ident::__DATE__ | Ident::__TIME__ | Ident::__STDC__
+        Ident::__LINE__
+            | Ident::__FILE__
+            | Ident::__DATE__
+            | Ident::__TIME__
+            | Ident::__STDC__
+            | Ident::__COUNTER__
+            | Ident::__INCLUDE_LEVEL__
     )
 }
 
