@@ -214,6 +214,7 @@ preintern! {
         __DATE__ => "__DATE__",
         __TIME__ => "__TIME__",
         __STDC__ => "__STDC__",
+        __VA_ARGS__ => "__VA_ARGS__",
 
         // --- Useful Later (Sema / Codegen) ---
         MAIN     => "main",

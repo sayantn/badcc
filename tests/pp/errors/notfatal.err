@@ -43,4 +43,8 @@ notfatal.c:13:17: error: newline in string literal
 13 | const char *s = "unterminated
    |                 ^^^^^^^^^^^^^
 
-9 errors generated.
+notfatal.c:16:20: warning: `__VA_ARGS__` can only appear in the expansion of a C99 variadic macro
+16 | #define WARN_VA(x) __VA_ARGS__
+   |                    ^^^^^^^^^^^
+
+1 warning and 9 errors generated.

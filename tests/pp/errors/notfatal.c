@@ -12,3 +12,5 @@ F(1, 2)
 #endif
 const char *s = "unterminated
 int ok;
+#define VREQ(a, b, ...) a b __VA_ARGS__
+#define WARN_VA(x) __VA_ARGS__

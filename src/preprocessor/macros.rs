@@ -18,7 +18,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub(super) struct Macro {
-    params: Option<Box<[Ident]>>,
+    params: Option<MacroParams>,
     body: Box<[MacroToken]>,
     pub(super) span: Span,
 }
@@ -113,18 +113,14 @@ impl MacroExpansionCtx {
                 };
                 source.next(); // consume `(`
 
-                let (mut args, rparen) = parse_args(source, lparen.span);
-                token.span = token.span.merge(rparen.span);
-
-                if params.is_empty() && args.len() == 1 && args[0].is_empty() {
-                    args.clear();
-                }
-                if !check_arity(name, macro_.span, token.span, params.len(), args.len()) {
+                let Some((args, rparen_hs)) =
+                    MacroArgs::parse(source, name, macro_, &mut token.span, lparen.span, params)
+                else {
                     source.pending_ws = token.whitespace & Whitespace::Space;
                     return None;
-                }
+                };
 
-                (args, Some(rparen.hideset))
+                (args, Some(rparen_hs))
             } else {
                 (MacroArgs::default(), None)
             };
@@ -313,6 +309,12 @@ impl MacroExpansionCtx {
                 token.span = token.span.with_parent(exp_frame.get());
                 out.push(ExpToken::from(token));
             }
+            MacroToken::VaComma(mut token, idx) => {
+                if !raw_args[idx].is_empty() {
+                    token.span = token.span.with_parent(exp_frame.get());
+                    out.push(ExpToken::from(token));
+                }
+            }
             MacroToken::RawParam(arg) => {
                 out.extend_from_slice(&raw_args[arg.idx]);
             }
@@ -408,6 +410,12 @@ pub(super) fn is_builtin(name: Ident) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacroParams {
+    names: Box<[Ident]>,
+    variadic: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MacroParam {
     idx: usize,
@@ -422,12 +430,13 @@ enum MacroToken {
     RawParam(MacroParam),              // parameter adjacent to `##` (unexpanded)
     Stringify(MacroParam, Whitespace), // `#param`
     Paste(Whitespace, Span),           // `##`
+    VaComma(PpToken, usize),           // `,` in `, ## __VA_ARGS__`
 }
 
 impl MacroToken {
     fn whitespace(self) -> Whitespace {
         match self {
-            Self::Token(tok) => tok.whitespace,
+            Self::Token(tok) | Self::VaComma(tok, _) => tok.whitespace,
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.whitespace,
             Self::Paste(whitespace, _) => whitespace,
         }
@@ -435,7 +444,7 @@ impl MacroToken {
 
     fn span(self) -> Span {
         match self {
-            Self::Token(tok) => tok.span,
+            Self::Token(tok) | Self::VaComma(tok, _) => tok.span,
             Self::Param(arg) | Self::RawParam(arg) | Self::Stringify(arg, _) => arg.span,
             Self::Paste(_, span) => span,
         }
@@ -452,7 +461,9 @@ impl MacroToken {
                 a.idx == b.idx
             }
             (Self::Stringify(a, wsa), Self::Stringify(b, wsb)) => a.idx == b.idx && wsa == wsb,
-            (Self::Paste(_, _), Self::Paste(_, _)) => true,
+            (Self::Paste(_, _), Self::Paste(_, _)) | (Self::VaComma(_, _), Self::VaComma(_, _)) => {
+                true
+            }
             _ => false,
         }
     }
@@ -472,6 +483,30 @@ impl MacroArgs {
     fn clear(&mut self) {
         self.tokens.clear();
         self.offsets.clear();
+    }
+
+    fn parse(
+        source: &mut TokenSource<impl Iterator<Item: Into<ExpToken>>>,
+        name: Ident,
+        macro_: &Macro,
+        invoc_span: &mut Span,
+        lparen_span: Span,
+        params: &MacroParams,
+    ) -> Option<(Self, Hideset)> {
+        let (mut args, rparen) = parse_args(source, lparen_span, params);
+        *invoc_span = invoc_span.merge(rparen.span);
+
+        if !params.variadic && params.names.is_empty() && args.len() == 1 && args[0].is_empty() {
+            args.clear();
+        }
+        if !check_arity(name, macro_.span, *invoc_span, params, args.len()) {
+            return None;
+        }
+        if params.variadic && args.len() == params.names.len() {
+            args.offsets.push(args.tokens.len());
+        }
+
+        Some((args, rparen.hideset))
     }
 }
 
@@ -508,36 +543,59 @@ impl LazyFrame {
 fn parse_macro_params(
     stream: &mut impl Iterator<Item = PpToken>,
     lparen_span: Span,
-) -> Box<[Ident]> {
+) -> MacroParams {
     let Some(mut token) = stream.next() else {
         emit_fatal!(lparen_span, "unterminated macro parameter list")
     };
 
     if token.kind == Punct(RParen) {
-        return Box::default();
+        return MacroParams {
+            names: Box::default(),
+            variadic: false,
+        };
     }
 
     let mut params: Vec<Spanned<Ident>> = Vec::new();
+    let mut variadic = false;
+
     loop {
+        if token.kind == Punct(Ellipsis) {
+            variadic = true;
+            match stream.next() {
+                Some(PpToken {
+                    kind: Punct(RParen),
+                    ..
+                }) => break,
+                Some(next) => emit_fatal!(next.span, "expected `)` after `...`, found `{next}`"),
+                None => emit_fatal!(lparen_span, "unterminated macro parameter list"),
+            }
+        }
+
         let Ident(param) = token.kind else {
             emit_fatal!(token.span, "expected parameter name, found `{token}`")
         };
 
-        if let Some(&prev) = params.iter().find(|p| p.node == param) {
+        if param == Ident::__VA_ARGS__ {
+            emit_err!(
+                token.span,
+                "`__VA_ARGS__` cannot be used as a macro parameter name"
+            );
+        } else if let Some(&prev) = params.iter().find(|p| p.node == param) {
             emit_err!(
                 token.span,
                 [prev.span],
                 "duplicate macro parameter `{param}`"
             );
+        } else {
+            params.push(Spanned::new(param, token.span));
         }
-        params.push(Spanned::new(param, token.span));
 
         let Some(sep) = stream.next() else {
             emit_fatal!(lparen_span, "unterminated macro parameter list")
         };
 
         match sep.kind {
-            Punct(RParen) => return params.into_iter().map(|p| p.node).collect(),
+            Punct(RParen) => break,
             Punct(Comma) => {
                 token = stream
                     .next()
@@ -546,17 +604,27 @@ fn parse_macro_params(
             _ => emit_fatal!(sep.span, "expected `,` or `)`, found `{sep}`"),
         }
     }
+
+    MacroParams {
+        names: params.into_iter().map(|p| p.node).collect(),
+        variadic,
+    }
 }
 
 fn parse_macro_body(
     stream: &mut impl Iterator<Item = PpToken>,
-    params: Option<&[Ident]>,
+    params: Option<&MacroParams>,
 ) -> Box<[MacroToken]> {
     let param_idx = |token: PpToken| {
         let Ident(ident) = token.kind else {
             return None;
         };
-        params?.iter().position(|&p| p == ident)
+        let params = params?;
+        if params.variadic && ident == Ident::__VA_ARGS__ {
+            Some(params.names.len())
+        } else {
+            params.names.iter().position(|&p| p == ident)
+        }
     };
 
     let mut body = Vec::new();
@@ -595,7 +663,9 @@ fn parse_macro_body(
                     );
                     body.push(MacroToken::Token(token));
                 }
-                Some(MacroToken::Paste(_, span)) => *span = span.merge(token.span),
+                Some(MacroToken::Paste(_, _)) => {
+                    emit_err!(token.span, "`##` cannot be followed by `##`");
+                }
                 Some(last) => {
                     if let MacroToken::Param(arg) = *last {
                         *last = MacroToken::RawParam(arg);
@@ -609,13 +679,32 @@ fn parse_macro_body(
                     whitespace: token.whitespace,
                     span: token.span,
                 };
-                if matches!(body.last(), Some(MacroToken::Paste(_, _))) {
+                if token.kind == Ident(Ident::__VA_ARGS__)
+                    && let [rest @ .., MacroToken::Token(comma), MacroToken::Paste(_, _)] =
+                        body.as_slice()
+                    && comma.kind == Punct(Comma)
+                    && !matches!(rest.last(), Some(MacroToken::Paste(_, _)))
+                {
+                    let comma = *comma;
+                    body.pop();
+                    body.pop();
+                    body.push(MacroToken::VaComma(comma, idx));
+                    body.push(MacroToken::Param(arg));
+                } else if matches!(body.last(), Some(MacroToken::Paste(_, _))) {
                     body.push(MacroToken::RawParam(arg));
                 } else {
                     body.push(MacroToken::Param(arg));
                 }
             }
-            _ => body.push(MacroToken::Token(token)),
+            _ => {
+                if token.kind == Ident(Ident::__VA_ARGS__) {
+                    emit_warn!(
+                        token.span,
+                        "`__VA_ARGS__` can only appear in the expansion of a C99 variadic macro"
+                    );
+                }
+                body.push(MacroToken::Token(token));
+            }
         }
     }
 
@@ -632,6 +721,7 @@ fn parse_macro_body(
 fn parse_args(
     iter: &mut impl Iterator<Item = ExpToken>,
     lparen_span: Span,
+    params: &MacroParams,
 ) -> (MacroArgs, ExpToken) {
     let mut parens_depth = 0;
     let mut args = MacroArgs {
@@ -654,7 +744,10 @@ fn parse_args(
                     return (args, token);
                 }
             }
-            Punct(Comma) if parens_depth == 0 => {
+            Punct(Comma)
+                if parens_depth == 0
+                    && (!params.variadic || args.offsets.len() <= params.names.len()) =>
+            {
                 args.offsets.push(args.tokens.len());
                 continue;
             }
@@ -666,7 +759,25 @@ fn parse_args(
     }
 }
 
-fn check_arity(name: Ident, def_span: Span, span: Span, expected: usize, got: usize) -> bool {
+fn check_arity(name: Ident, def_span: Span, span: Span, params: &MacroParams, got: usize) -> bool {
+    let expected = params.names.len();
+    if params.variadic {
+        if got >= expected {
+            return true;
+        }
+        let plural = if expected == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
+        emit_err!(
+            span,
+            "macro `{name}` requires at least {expected} {plural}, but only {got} given"
+        );
+        emit_note!(def_span, "macro `{name}` defined here");
+        return false;
+    }
+
     if expected == got {
         return true;
     }
