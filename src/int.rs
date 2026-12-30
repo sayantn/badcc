@@ -49,28 +49,20 @@ impl TargetInt {
         } else {
             size.unsigned_max()
         };
-        if val <= max {
-            Some(Self {
-                raw: val,
-                size,
-                signed,
-            })
-        } else {
-            None
-        }
+        (val <= max).then_some(Self {
+            raw: val,
+            size,
+            signed,
+        })
     }
 
     pub fn try_from_i128(val: i128, size: Size, signed: bool) -> Option<Self> {
         if signed {
-            if val >= size.signed_min() && val <= size.signed_max() {
-                Some(Self {
-                    raw: val.cast_unsigned() & size.mask(),
-                    size,
-                    signed: true,
-                })
-            } else {
-                None
-            }
+            (val >= size.signed_min() && val <= size.signed_max()).then(|| Self {
+                raw: val.cast_unsigned() & size.mask(),
+                size,
+                signed: true,
+            })
         } else if val >= 0 && val.cast_unsigned() <= size.unsigned_max() {
             Some(Self {
                 raw: val.cast_unsigned(),

@@ -701,9 +701,9 @@ mod tests {
         let (logical, edits) = preprocess_phase12(b"a\\\nb\\\r\nc??/\nd\n");
         assert_eq!(logical.as_deref(), Some(b"abcd\n".as_slice()));
         assert_eq!(edits.len(), 3);
-        assert_eq!((edits[0].logical_offset, edits[0].phys_delta,), (1, 2));
-        assert_eq!((edits[1].logical_offset, edits[1].phys_delta,), (2, 5));
-        assert_eq!((edits[2].logical_offset, edits[2].phys_delta,), (3, 9));
+        assert_eq!((edits[0].logical_offset, edits[0].phys_delta), (1, 2));
+        assert_eq!((edits[1].logical_offset, edits[1].phys_delta), (2, 5));
+        assert_eq!((edits[2].logical_offset, edits[2].phys_delta), (3, 9));
 
         // Adjacent trigraph + splice (`??=\\\n`) merges at logical_offset 1 while keeping prev_was_trigraph.
         let (logical, edits) = preprocess_phase12(b"??=\\\nx\n");

@@ -3,10 +3,8 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use badcc::{
-    TargetOptions,
-    preprocessor::{Lexer, Preprocessor, Whitespace},
-};
+use badcc::TargetOptions;
+use badcc::preprocessor::{Lexer, Preprocessor, Whitespace};
 use clap::{Arg, ArgAction, Command, value_parser};
 
 fn main() -> ExitCode {

@@ -664,6 +664,7 @@ fn record(span: Span, secondary: &[Span], level: Level, message: fmt::Arguments<
     let _ = diag::write_diag(&mut buf, span, secondary, message, level);
 
     if cfg!(test) {
+        // emit via eprintln! so that libtest can capture the output
         eprint!("{}", String::from_utf8_lossy_owned(buf));
     } else {
         let _ = io::stderr().lock().write_all(&buf);

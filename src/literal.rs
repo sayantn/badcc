@@ -271,7 +271,7 @@ pub(crate) enum Escape {
     Error,
 }
 
-pub(crate) fn parse_escape(bytes: &mut &[u8], size: Size, span: Span) -> Escape {
+fn parse_escape(bytes: &mut &[u8], size: Size, span: Span) -> Escape {
     let max = u32::try_from(size.unsigned_max()).expect("character width is at most 4 bytes");
     let Some((&esc, rest)) = bytes.split_first() else {
         unreachable!("lexer guarantees a byte following `\\` in quoted literals")
