@@ -549,7 +549,7 @@ impl Preprocessor {
         let file = match rest {
             [] => None,
             [file_tok, extra @ ..] => {
-                let PpTokenKind::Quoted(QuotedKind::String, file) = file_tok.kind else {
+                let PpTokenKind::Quoted(QuotedKind::STRING, file) = file_tok.kind else {
                     emit_err!(file_tok.span, "`{file_tok}` is not a valid filename");
                     return;
                 };

@@ -102,3 +102,13 @@ bad_elifndef_dead_operand
 #elifndef NOPE
 #endif
 #endif
+
+// C23 UTF-8 / UTF-16 / UTF-32 character constants, unsigned promotion, and raw hex escapes
+#if u8'a' == 97 && u8'\xff' > 0 && u'é' == 0xE9 && u'\xd800' == 0xD800 && u'\xffff' > 0 && U'😀' == 0x1F600 && U'\x110000' == 0x110000 && U'\xffffffff' > 0
+ok_utf_chars
+#endif
+
+// Universal character names (allowed < 0xA0 exceptions, BMP, and non-BMP)
+#if '\u0024' == '$' && u8'\u0040' == '@' && u8'\u0060' == '`' && u'\u00e9' == 0xE9 && U'\U0001F600' == 0x1F600
+ok_ucn_chars
+#endif

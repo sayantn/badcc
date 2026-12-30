@@ -12,3 +12,5 @@ ok_escapes
 ok_empty_macro
 ok_elifdef
 ok_elifndef
+ok_utf_chars
+ok_ucn_chars

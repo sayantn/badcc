@@ -9,7 +9,9 @@ use log::trace;
 
 use super::PpTokenKind::{self, *};
 use super::hideset::{Hideset, HidesetTable};
-use super::{ExpToken, IncludeCtx, PpToken, QuotedKind, TokenSource, Whitespace, include};
+use super::{
+    ExpToken, IncludeCtx, PpToken, QuotedKind, QuotedPrefix, TokenSource, Whitespace, include,
+};
 use crate::Punct::*;
 use crate::{Expansion, Ident, PpNumber, QuotedData, Span, Spanned};
 
@@ -393,9 +395,9 @@ impl MacroExpansionCtx {
     fn expand_builtin(&self, name: Ident, span: Span) -> Option<PpTokenKind> {
         Some(match name {
             Ident::__LINE__ => Number(PpNumber::intern(&span.root().line().to_string())),
-            Ident::__FILE__ => Quoted(QuotedKind::String, span.root().file()),
-            Ident::__DATE__ => Quoted(QuotedKind::String, self.date),
-            Ident::__TIME__ => Quoted(QuotedKind::String, self.time),
+            Ident::__FILE__ => Quoted(QuotedKind::STRING, span.root().file()),
+            Ident::__DATE__ => Quoted(QuotedKind::STRING, self.date),
+            Ident::__TIME__ => Quoted(QuotedKind::STRING, self.time),
             Ident::__STDC__ => Number(PpNumber::ONE),
             Ident::__COUNTER__ => {
                 let n = self.counter.get();
@@ -909,7 +911,7 @@ fn stringify_tokens(tokens: &[ExpToken], span: Span) -> Option<ExpToken> {
         first = false;
 
         if let Quoted(kind, data) = token.kind {
-            bytes.extend_from_slice(kind.prefix());
+            bytes.extend_from_slice(kind.prefix.prefix().as_bytes());
 
             let terminator = if kind.is_string() { b"\\\"" } else { &b"'"[..] };
 
@@ -937,7 +939,7 @@ fn stringify_tokens(tokens: &[ExpToken], span: Span) -> Option<ExpToken> {
 
     Some(ExpToken {
         tok: PpToken {
-            kind: Quoted(QuotedKind::String, QuotedData::intern(&bytes)),
+            kind: Quoted(QuotedKind::STRING, QuotedData::intern(&bytes)),
             whitespace: Whitespace::None,
             span,
         },
@@ -998,14 +1000,10 @@ fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
             }
             Ident(with_concat(lhs.as_str(), rhs, Ident::intern))
         }
-        (Ident(lhs), Quoted(kind, rhs)) if lhs.as_str() == "L" && !kind.is_wide() => {
-            let kind = if kind.is_char() {
-                QuotedKind::WideChar
-            } else {
-                QuotedKind::WideString
-            };
-            Quoted(kind, rhs)
-        }
+        (Ident(lhs), Quoted(kind, rhs)) if kind.prefix == QuotedPrefix::None => Quoted(
+            QuotedKind::new(QuotedPrefix::parse(lhs.as_str())?, kind.delim),
+            rhs,
+        ),
         (Number(lhs), Ident(rhs)) => {
             Number(with_concat(lhs.as_str(), rhs.as_str(), PpNumber::intern))
         }

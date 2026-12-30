@@ -85,7 +85,7 @@ pub(super) fn parse_expanded_header(
     trailing_is_err: bool,
 ) -> Option<(HeaderKind, Cow<'static, [u8]>, Span)> {
     match tokens {
-        [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::String, data) = tok.kind => {
+        [tok, rest @ ..] if let PpTokenKind::Quoted(QuotedKind::STRING, data) = tok.kind => {
             if let Some(extra) = rest.first() {
                 if trailing_is_err {
                     emit_err!(extra.span, "extra tokens in `{directive}`");

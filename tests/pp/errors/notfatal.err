@@ -133,4 +133,26 @@ notfatal.c:49:10: note: in expansion of macro `EMPTY_A`
 49 | #include EMPTY_A
    |          ^^^^^^^
 
-1 warning and 23 errors generated.
+notfatal.c:2:21: error: pasting `L` and `u"x"` does not give a valid preprocessing token
+2 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+notfatal.c:53:1: note: in expansion of macro `CAT`
+53 | CAT(L, u"x")
+   | ^^^^^^^^^^^^
+
+notfatal.c:2:21: error: pasting `u8` and `L'a'` does not give a valid preprocessing token
+2 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+notfatal.c:54:1: note: in expansion of macro `CAT`
+54 | CAT(u8, L'a')
+   | ^^^^^^^^^^^^^
+
+notfatal.c:56:18: error: newline in UTF-8 string literal
+56 | const char *s8 = u8"unterminated
+   |                  ^^^^^^^^^^^^^^^
+
+notfatal.c:58:11: error: newline in UTF-32 character literal
+58 | int c32 = U'a
+   |           ^^^
+
+1 warning and 27 errors generated.

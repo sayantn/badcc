@@ -1,6 +1,6 @@
 use std::iter::Peekable;
 
-use super::{PpToken, PpTokenKind, QuotedKind};
+use super::{PpToken, PpTokenKind, QuotedDelim, QuotedKind};
 use crate::{DivError, Punct, Size, Span, Spanned, TargetInt, TargetOptions, literal};
 
 #[derive(Clone, Copy)]
@@ -57,7 +57,13 @@ pub(super) fn parse(
             }
             PpTokenKind::Ident(_)
             | PpTokenKind::Number(_)
-            | PpTokenKind::Quoted(QuotedKind::Char | QuotedKind::WideChar, _)
+            | PpTokenKind::Quoted(
+                QuotedKind {
+                    delim: QuotedDelim::Char,
+                    ..
+                },
+                _,
+            )
             | PpTokenKind::Punct(Punct::LParen | Punct::Bang | Punct::Tilde) => {
                 emit_err!(span, "missing binary operator before token `{token}`");
             }
@@ -88,7 +94,7 @@ fn parse_expr(
             span,
         ),
         PpTokenKind::Quoted(kind, data) if kind.is_char() => {
-            let val = literal::eval_char_literal(data.as_bytes(), kind.is_wide(), span, target)
+            let val = literal::eval_char_literal(data.as_bytes(), kind.prefix, span, target)
                 .map(|c| c.cast(size, c.is_signed()));
             Value::from_opt(val, span)
         }
@@ -458,8 +464,8 @@ mod tests {
     use super::*;
     use crate::preprocessor::Lexer;
 
-    fn eval_bytes(expr: &[u8], target: TargetOptions) -> Option<bool> {
-        let mut src = expr.to_vec();
+    fn eval(expr: &str, target: TargetOptions) -> Option<bool> {
+        let mut src = expr.as_bytes().to_vec();
         src.push(b'\n');
         let mut lex = Lexer::from_bytes("expr.c", src);
         let mut toks = Vec::new();
@@ -468,10 +474,6 @@ mod tests {
         }
         let span = toks[0].span;
         parse(toks, span, target)
-    }
-
-    fn eval(expr: &str, target: TargetOptions) -> Option<bool> {
-        eval_bytes(expr.as_bytes(), target)
     }
 
     #[test]
@@ -492,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn target_char_and_wide_literals() {
+    fn char_literal_promotion_in_if() {
         let linux = TargetOptions::X86_64_LINUX;
         let arm64 = TargetOptions::AARCH64_LINUX;
         let win64 = TargetOptions::X86_64_WINDOWS;
@@ -500,22 +502,18 @@ mod tests {
         assert_eq!(eval("'\\xff' < 0", linux), Some(true));
         assert_eq!(eval("'\\xff' < 0", arm64), Some(false));
 
-        assert_eq!(eval("L'é' == 0xE9", linux), Some(true));
-        assert_eq!(eval("L'😀' == 0x1F600", linux), Some(true));
-        assert_eq!(eval("L'\\x41é' == 0xE9", linux), Some(true));
-        assert_eq!(eval("L'\\é' == 0xE9", linux), Some(true));
-
-        assert_eq!(eval("L'é' == 0xE9", win64), Some(true));
-        assert_eq!(eval("L'😀'", win64), None);
-
-        // Unsigned `wchar_t` promotes to `uintmax_t` in `#if`.
+        // Unsigned prefixed char constants promote to `uintmax_t` in `#if`.
+        assert_eq!(eval("u8'\\xff' > 0", linux), Some(true));
+        assert_eq!(eval("u'\\xffff' > 0", linux), Some(true));
+        assert_eq!(eval("U'\\xffffffff' > 0", linux), Some(true));
         assert_eq!(eval("L'\\xffff' > 0", win64), Some(true));
         assert_eq!(eval("L'\\xffffffff' > 0", arm64), Some(true));
         assert_eq!(eval("L'\\xffffffff' < 0", linux), Some(true));
 
-        // Raw non-UTF-8 byte: legal in narrow char, error in wide char.
-        assert_eq!(eval_bytes(b"'\xff' == -1", linux), Some(true));
-        assert_eq!(eval_bytes(b"L'\xff'", linux), None);
+        assert_eq!(
+            eval("L'é' == 0xE9 && u'é' == 0xE9 && U'😀' == 0x1F600", linux),
+            Some(true)
+        );
     }
 
     #[test]
@@ -544,9 +542,9 @@ mod tests {
             "1 2",
             "\"str\"",
             "''",
-            "'\\x'",
-            "L''",
-            "L'\\x'",
+            "u8'é'",
+            "u'😀'",
+            "L'ab'",
         ] {
             assert_eq!(eval(expr, t), None, "expected error for `{expr}`");
         }

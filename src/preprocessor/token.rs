@@ -6,41 +6,111 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use crate::{Ident, PpNumber, Punct, QuotedData, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QuotedKind {
+pub enum QuotedPrefix {
+    None,
+    Wide,
+    Utf8,
+    Utf16,
+    Utf32,
+}
+
+impl QuotedPrefix {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "" => Self::None,
+            "L" => Self::Wide,
+            "u8" => Self::Utf8,
+            "u" => Self::Utf16,
+            "U" => Self::Utf32,
+            _ => return None,
+        })
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Wide => "L",
+            Self::Utf8 => "u8",
+            Self::Utf16 => "u",
+            Self::Utf32 => "U",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Wide => "wide",
+            Self::Utf8 => "UTF-8",
+            Self::Utf16 => "UTF-16",
+            Self::Utf32 => "UTF-32",
+        }
+    }
+
+    pub fn type_name(self) -> &'static str {
+        match self {
+            Self::None => "char",
+            Self::Wide => "wchar_t",
+            Self::Utf8 => "char8_t",
+            Self::Utf16 => "char16_t",
+            Self::Utf32 => "char32_t",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuotedDelim {
     Char,
-    WideChar,
     String,
-    WideString,
+}
+
+impl QuotedDelim {
+    pub fn terminator(self) -> u8 {
+        match self {
+            Self::Char => b'\'',
+            Self::String => b'"',
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QuotedKind {
+    pub prefix: QuotedPrefix,
+    pub delim: QuotedDelim,
 }
 
 impl QuotedKind {
-    pub fn is_string(self) -> bool {
-        matches!(self, Self::String | Self::WideString)
+    pub const CHAR: Self = Self::new(QuotedPrefix::None, QuotedDelim::Char);
+    pub const STRING: Self = Self::new(QuotedPrefix::None, QuotedDelim::String);
+
+    pub const fn new(prefix: QuotedPrefix, delim: QuotedDelim) -> Self {
+        Self { prefix, delim }
     }
 
     pub fn is_char(self) -> bool {
-        matches!(self, Self::Char | Self::WideChar)
+        self.delim == QuotedDelim::Char
     }
 
-    pub fn is_wide(self) -> bool {
-        matches!(self, Self::WideChar | Self::WideString)
+    pub fn is_string(self) -> bool {
+        self.delim == QuotedDelim::String
     }
 
     pub fn terminator(self) -> u8 {
-        if self.is_char() { b'\'' } else { b'"' }
+        self.delim.terminator()
     }
+}
 
-    pub fn prefix(self) -> &'static [u8] {
-        if self.is_wide() { b"L" } else { b"" }
-    }
-
-    pub fn desc(self) -> &'static str {
-        match self {
-            Self::Char => "character",
-            Self::WideChar => "wide character",
-            Self::String => "string",
-            Self::WideString => "wide string",
-        }
+impl Display for QuotedKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let prefix = self.prefix.as_str();
+        let name = match self.delim {
+            QuotedDelim::Char => "character",
+            QuotedDelim::String => "string",
+        };
+        write!(
+            f,
+            "{prefix}{}{name}",
+            if prefix.is_empty() { "" } else { " " }
+        )
     }
 }
 
@@ -61,7 +131,7 @@ impl PpTokenKind {
             Self::Ident(ident) => ident.as_str().as_bytes(),
             Self::Number(number) => number.as_str().as_bytes(),
             Self::Quoted(kind, data) => {
-                out.extend_from_slice(kind.prefix());
+                out.extend_from_slice(kind.prefix.prefix().as_bytes());
                 out.push(kind.terminator());
                 out.extend_from_slice(data.as_bytes());
                 out.push(kind.terminator());
@@ -89,9 +159,7 @@ impl Display for PpTokenKind {
             Self::Pound => f.write_char('#'),
             Self::DoublePound => f.write_str("##"),
             Self::Quoted(kind, data) => {
-                if kind.is_wide() {
-                    f.write_char('L')?;
-                }
+                f.write_str(kind.prefix.prefix())?;
                 let term = char::from(kind.terminator());
                 f.write_char(term)?;
                 for chunk in data.as_bytes().utf8_chunks() {
@@ -196,7 +264,10 @@ mod tests {
     #[test]
     fn write_bytes_and_display() {
         let mut buf = Vec::new();
-        let wide = PpTokenKind::Quoted(QuotedKind::WideString, QuotedData::intern(b"hi\\n"));
+        let wide = PpTokenKind::Quoted(
+            QuotedKind::new(QuotedPrefix::Wide, QuotedDelim::String),
+            QuotedData::intern(b"hi\\n"),
+        );
         wide.write_bytes(&mut buf);
         assert_eq!(buf, b"L\"hi\\n\"");
         assert_eq!(wide.to_string(), "L\"hi\\n\"");

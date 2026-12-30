@@ -48,3 +48,12 @@ VREQ(1)
 #include EMPTY_Q
 #include EMPTY_A
 int ok_after_empty_include;
+
+// Invalid paste onto an already-prefixed literal
+CAT(L, u"x")
+CAT(u8, L'a')
+
+const char *s8 = u8"unterminated
+int ok_u8;
+int c32 = U'a
+int ok_u32;

@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use super::{HeaderKind, PpToken, PpTokenKind, QuotedKind, Whitespace};
+use super::{HeaderKind, PpToken, PpTokenKind, QuotedDelim, QuotedKind, QuotedPrefix, Whitespace};
 use crate::{Edit, Ident, PpNumber, QuotedData, SourceInstance, Span};
 
 pub(crate) fn preprocess_phase12(raw: &[u8]) -> (Option<Box<[u8]>>, Box<[Edit]>) {
@@ -437,25 +437,30 @@ impl Lexer {
                 return Some(self.finish_token(kind, whitespace));
             }
             b'\'' => {
-                let kind = self.quoted(QuotedKind::Char);
+                let kind = self.quoted(QuotedKind::CHAR);
                 return Some(self.finish_token(kind, whitespace));
             }
             b'"' => {
-                let kind = self.quoted(QuotedKind::String);
+                let kind = self.quoted(QuotedKind::STRING);
                 return Some(self.finish_token(kind, whitespace));
             }
-            b'L' => {
-                let kind = match self.bytes.get(self.offset) {
-                    Some(&b'\'') => {
-                        self.offset += 1;
-                        self.quoted(QuotedKind::WideChar)
-                    }
-                    Some(&b'"') => {
-                        self.offset += 1;
-                        self.quoted(QuotedKind::WideString)
-                    }
-                    _ => self.ident(),
+            b'L' | b'U' => {
+                let prefix = if first == b'L' {
+                    QuotedPrefix::Wide
+                } else {
+                    QuotedPrefix::Utf32
                 };
+                let kind = self.prefixed_quoted_or_ident(prefix);
+                return Some(self.finish_token(kind, whitespace));
+            }
+            b'u' => {
+                let prefix = if self.bytes.get(self.offset) == Some(&b'8') {
+                    self.offset += 1;
+                    QuotedPrefix::Utf8
+                } else {
+                    QuotedPrefix::Utf16
+                };
+                let kind = self.prefixed_quoted_or_ident(prefix);
                 return Some(self.finish_token(kind, whitespace));
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -466,6 +471,20 @@ impl Lexer {
         };
 
         Some(self.finish_token(Punct(punct), whitespace))
+    }
+
+    fn prefixed_quoted_or_ident(&mut self, prefix: QuotedPrefix) -> PpTokenKind {
+        match self.bytes.get(self.offset) {
+            Some(&b'\'') => {
+                self.offset += 1;
+                self.quoted(QuotedKind::new(prefix, QuotedDelim::Char))
+            }
+            Some(&b'"') => {
+                self.offset += 1;
+                self.quoted(QuotedKind::new(prefix, QuotedDelim::String))
+            }
+            _ => self.ident(),
+        }
     }
 
     fn finish_token(&mut self, kind: PpTokenKind, whitespace: Whitespace) -> PpToken {
@@ -628,7 +647,7 @@ impl Lexer {
                 b'\\' => match self.bytes.get(i + 1) {
                     Some(&b'\n') => {
                         self.offset = i + 1;
-                        emit_err!(self.finish_span(), "newline in {} literal", kind.desc());
+                        emit_err!(self.finish_span(), "newline in {kind} literal");
                         return &self.bytes[content_start..i];
                     }
                     Some(_) => i += 2,
@@ -636,7 +655,7 @@ impl Lexer {
                 },
                 b'\n' => {
                     self.offset = i;
-                    emit_err!(self.finish_span(), "newline in {} literal", kind.desc());
+                    emit_err!(self.finish_span(), "newline in {kind} literal");
                     return &self.bytes[content_start..i];
                 }
                 _ => unreachable!(),
@@ -644,7 +663,7 @@ impl Lexer {
         }
 
         self.offset = self.bytes.len();
-        emit_fatal!(self.finish_span(), "unterminated {} literal", kind.desc())
+        emit_fatal!(self.finish_span(), "unterminated {kind} literal")
     }
 
     fn skip_inactive_line(&mut self) -> Option<()> {
@@ -671,9 +690,9 @@ impl Lexer {
                     self.mark_start();
                     self.offset += 1;
                     let kind = if b == b'"' {
-                        QuotedKind::String
+                        QuotedKind::STRING
                     } else {
-                        QuotedKind::Char
+                        QuotedKind::CHAR
                     };
                     self.scan_quoted(kind);
                 }
@@ -760,7 +779,7 @@ mod tests {
         let first = lex.next_token().unwrap();
         assert!(matches!(
             first.kind,
-            PpTokenKind::Quoted(QuotedKind::String, _)
+            PpTokenKind::Quoted(QuotedKind::STRING, _)
         ));
 
         let second = lex.next_token().unwrap();

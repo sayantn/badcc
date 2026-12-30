@@ -1,3 +1,4 @@
+use crate::preprocessor::QuotedPrefix;
 use crate::{IntRank, Size, Span, TargetInt, TargetOptions, TypeLayout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,9 +129,30 @@ fn parse_int_suffix(suffix: &[u8]) -> Option<(bool, IntRank)> {
     Some((unsigned, rank))
 }
 
+enum DecodedUnit {
+    Char(char),
+    Raw(u32),
+}
+
+enum Escape {
+    Unit(DecodedUnit),
+    Unknown,
+    Error,
+}
+
+fn prefix_layout(prefix: QuotedPrefix, target: TargetOptions) -> (Size, bool) {
+    match prefix {
+        QuotedPrefix::None => (TypeLayout::CHAR.size(), target.char_signed()),
+        QuotedPrefix::Utf8 => (Size::B1, false),
+        QuotedPrefix::Utf16 => (Size::B2, false),
+        QuotedPrefix::Utf32 => (Size::B4, false),
+        QuotedPrefix::Wide => (target.wchar_t().size(), target.wchar_signed()),
+    }
+}
+
 pub(crate) fn eval_char_literal(
     contents: &[u8],
-    wide: bool,
+    prefix: QuotedPrefix,
     span: Span,
     target: TargetOptions,
 ) -> Option<TargetInt> {
@@ -139,59 +161,11 @@ pub(crate) fn eval_char_literal(
         return None;
     }
 
-    if wide {
-        eval_wide_char_literal(contents, span, target)
-    } else {
+    if prefix == QuotedPrefix::None {
         eval_narrow_char_literal(contents, span, target)
+    } else {
+        eval_prefixed_char_literal(contents, prefix, span, target)
     }
-}
-
-fn eval_wide_char_literal(contents: &[u8], span: Span, target: TargetOptions) -> Option<TargetInt> {
-    let Ok(s) = str::from_utf8(contents) else {
-        emit_err!(span, "invalid UTF-8 in wide character constant");
-        return None;
-    };
-
-    let size = target.wchar_t().size();
-    let mut chars = s.chars();
-    let mut last = 0;
-    let mut count = 0usize;
-
-    while let Some(ch) = chars.next() {
-        last = if ch == '\\' {
-            let tail = chars.as_str();
-            let mut bytes = tail.as_bytes();
-            match parse_escape(&mut bytes, size, span) {
-                Escape::Valid(val) => {
-                    chars = tail[tail.len() - bytes.len()..].chars();
-                    val
-                }
-                Escape::Unknown => {
-                    let Some(esc) = chars.next() else {
-                        unreachable!(
-                            "lexer guarantees a character following `\\` in quoted literals"
-                        )
-                    };
-                    emit_warn!(span, "unknown escape sequence: `\\{}`", esc.escape_debug());
-                    encode_wide_char(esc, size, span)?
-                }
-                Escape::Error => return None,
-            }
-        } else {
-            encode_wide_char(ch, size, span)?
-        };
-        count += 1;
-    }
-
-    if count > 1 {
-        emit_warn!(span, "multi-character wide character constant");
-    }
-
-    Some(TargetInt::from_u128_trunc(
-        u128::from(last),
-        size,
-        target.wchar_signed(),
-    ))
 }
 
 fn eval_narrow_char_literal(
@@ -199,76 +173,147 @@ fn eval_narrow_char_literal(
     span: Span,
     target: TargetOptions,
 ) -> Option<TargetInt> {
-    let size = target.int().size();
+    let int_size = target.int().size();
     let mut acc = 0u128;
     let mut count = 0usize;
 
-    while let Some(&byte) = contents.split_off_first() {
-        let byte = if byte == b'\\' {
-            match parse_escape(&mut contents, Size::B1, span) {
-                Escape::Valid(val) => val,
-                Escape::Unknown => {
-                    let Some(&other) = contents.split_off_first() else {
-                        unreachable!("lexer guarantees a byte following `\\` in quoted literals")
-                    };
-                    emit_warn!(
-                        span,
-                        "unknown escape sequence: `\\{}`",
-                        other.escape_ascii()
-                    );
-                    u32::from(other)
-                }
-                Escape::Error => return None,
+    while !contents.is_empty() {
+        match next_narrow_unit(&mut contents, span)? {
+            DecodedUnit::Raw(byte) => {
+                acc = (acc << 8) | u128::from(byte);
+                count += 1;
             }
-        } else {
-            u32::from(byte)
-        };
-        acc = (acc << 8) | u128::from(byte);
-        count += 1;
+            DecodedUnit::Char(ch) => {
+                let mut buf = [0u8; 4];
+                for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                    acc = (acc << 8) | u128::from(b);
+                    count += 1;
+                }
+            }
+        }
     }
 
     if count == 1 {
-        Some(
+        return Some(
             TargetInt::from_u128_trunc(acc, TypeLayout::CHAR.size(), target.char_signed())
-                .cast(size, true),
-        )
+                .cast(int_size, true),
+        );
+    }
+
+    if count > usize::from(int_size.bytes()) {
+        emit_warn!(
+            span,
+            "multi-character literal with {count} characters exceeds `int` size of {} bytes",
+            int_size.bytes()
+        );
     } else {
-        if count > usize::from(size.bytes()) {
+        emit_warn!(span, "multi-character character constant");
+    }
+    Some(TargetInt::from_u128_trunc(acc, int_size, true))
+}
+
+fn eval_prefixed_char_literal(
+    contents: &[u8],
+    prefix: QuotedPrefix,
+    span: Span,
+    target: TargetOptions,
+) -> Option<TargetInt> {
+    let Ok(mut s) = str::from_utf8(contents) else {
+        emit_err!(
+            span,
+            "invalid UTF-8 in {} character constant",
+            prefix.as_str()
+        );
+        return None;
+    };
+
+    let (unit_size, signed) = prefix_layout(prefix, target);
+    let unit = next_utf8_unit(&mut s, unit_size, span)?;
+
+    if !s.is_empty() {
+        emit_err!(
+            span,
+            "{} character constants may not contain multiple characters",
+            prefix.as_str()
+        );
+        return None;
+    }
+
+    let val = match unit {
+        DecodedUnit::Raw(v) => v,
+        DecodedUnit::Char(ch) => encode_single_unit(ch, prefix, unit_size, span)?,
+    };
+    Some(TargetInt::from_u128_trunc(
+        u128::from(val),
+        unit_size,
+        signed,
+    ))
+}
+
+fn next_narrow_unit(bytes: &mut &[u8], span: Span) -> Option<DecodedUnit> {
+    let &byte = bytes.split_off_first().expect("caller checked non-empty");
+    if byte != b'\\' {
+        return Some(DecodedUnit::Raw(u32::from(byte)));
+    }
+
+    match parse_escape(bytes, Size::B1, span) {
+        Escape::Unit(u) => Some(u),
+        Escape::Error => None,
+        Escape::Unknown => {
+            let &other = bytes.split_off_first().unwrap();
             emit_warn!(
                 span,
-                "multi-character literal with {count} characters exceeds `int` size of {} bytes",
-                size.bytes()
+                "unknown escape sequence: `\\{}`",
+                other.escape_ascii()
             );
-        } else {
-            emit_warn!(span, "multi-character character constant");
+            Some(DecodedUnit::Raw(u32::from(other)))
         }
-        Some(TargetInt::from_u128_trunc(acc, size, true))
     }
 }
 
-pub(crate) fn encode_wide_char(ch: char, size: Size, span: Span) -> Option<u32> {
+fn next_utf8_unit(s: &mut &str, unit_size: Size, span: Span) -> Option<DecodedUnit> {
+    let mut chars = s.chars();
+    let ch = chars.next().expect("caller checked non-empty");
+    *s = chars.as_str();
+
+    if ch != '\\' {
+        return Some(DecodedUnit::Char(ch));
+    }
+
+    let mut bytes = s.as_bytes();
+    match parse_escape(&mut bytes, unit_size, span) {
+        Escape::Unit(u) => {
+            *s = &s[s.len() - bytes.len()..];
+            Some(u)
+        }
+        Escape::Error => None,
+        Escape::Unknown => {
+            let esc = chars.next().unwrap();
+            *s = chars.as_str();
+            emit_warn!(span, "unknown escape sequence: `\\{}`", esc.escape_debug());
+            Some(DecodedUnit::Char(esc))
+        }
+    }
+}
+
+fn encode_single_unit(ch: char, prefix: QuotedPrefix, size: Size, span: Span) -> Option<u32> {
     let fits = match size {
         Size::B1 => ch.len_utf8() == 1,
         Size::B2 => ch.len_utf16() == 1,
         Size::B4 => true,
-        _ => unreachable!("wchar_t is at most 4 bytes"),
+        _ => unreachable!("character width is at most 4 bytes"),
     };
     if fits {
         Some(u32::from(ch))
     } else {
         emit_err!(
             span,
-            "character `{ch}` (U+{:04X}) cannot be represented in a single `wchar_t`",
-            u32::from(ch)
+            "character U+{:04X} cannot be represented in a single `{}` code unit",
+            u32::from(ch),
+            prefix.type_name(),
         );
         None
     }
-}
-
-pub(crate) enum Escape {
-    Valid(u32),
-    Unknown,
-    Error,
 }
 
 fn parse_escape(bytes: &mut &[u8], size: Size, span: Span) -> Escape {
@@ -277,68 +322,107 @@ fn parse_escape(bytes: &mut &[u8], size: Size, span: Span) -> Escape {
         unreachable!("lexer guarantees a byte following `\\` in quoted literals")
     };
 
-    let val = match esc {
-        b'\'' => u32::from(b'\''),
-        b'"' => u32::from(b'"'),
-        b'?' => u32::from(b'?'),
-        b'\\' => u32::from(b'\\'),
+    let simple = match esc {
+        b'\'' => b'\'',
+        b'"' => b'"',
+        b'?' => b'?',
+        b'\\' => b'\\',
         b'a' => 0x07,
         b'b' => 0x08,
         b'f' => 0x0c,
-        b'n' => u32::from(b'\n'),
-        b'r' => u32::from(b'\r'),
-        b't' => u32::from(b'\t'),
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
         b'v' => 0x0b,
-
-        b'0'..=b'7' => {
-            *bytes = rest;
-            let mut val = u32::from(esc - b'0');
-            for _ in 0..2 {
-                let Some((&next @ b'0'..=b'7', tail)) = bytes.split_first() else {
-                    break;
-                };
-                *bytes = tail;
-                val = (val << 3) | u32::from(next - b'0');
-            }
-            if val > max {
-                emit_warn!(span, "octal escape sequence out of range");
-                val &= max;
-            }
-            return Escape::Valid(val);
-        }
-
+        b'0'..=b'7' => return parse_octal_escape(bytes, max, span),
         b'x' => {
             *bytes = rest;
-            let mut val = 0u32;
-            let mut seen_digit = false;
-            let mut overflowed = false;
-
-            while let Some((&b, tail)) = bytes.split_first()
-                && let Some(digit) = hex_digit(b)
-            {
-                *bytes = tail;
-
-                seen_digit = true;
-                overflowed |= val > (max >> 4);
-                val = ((val << 4) | u32::from(digit)) & max;
-            }
-
-            if !seen_digit {
-                emit_err!(span, "`\\x` used with no following hex digits");
-                return Escape::Error;
-            }
-            if overflowed {
-                emit_warn!(span, "hex escape sequence out of range");
-            }
-
-            return Escape::Valid(val);
+            return parse_hex_escape(bytes, max, span);
         }
-
+        b'u' | b'U' => {
+            *bytes = rest;
+            return parse_ucn(esc, bytes, span);
+        }
         _ => return Escape::Unknown,
     };
 
     *bytes = rest;
-    Escape::Valid(val)
+    Escape::Unit(DecodedUnit::Raw(u32::from(simple)))
+}
+
+fn parse_octal_escape(bytes: &mut &[u8], max: u32, span: Span) -> Escape {
+    let mut val = 0u32;
+    for _ in 0..3 {
+        let Some((&b @ b'0'..=b'7', tail)) = bytes.split_first() else {
+            break;
+        };
+        *bytes = tail;
+        val = (val << 3) | u32::from(b - b'0');
+    }
+    if val > max {
+        emit_warn!(span, "octal escape sequence out of range");
+        val &= max;
+    }
+    Escape::Unit(DecodedUnit::Raw(val))
+}
+
+fn parse_hex_escape(bytes: &mut &[u8], max: u32, span: Span) -> Escape {
+    let mut val = 0u32;
+    let mut seen_digit = false;
+    let mut overflowed = false;
+
+    while let Some((&b, tail)) = bytes.split_first()
+        && let Some(digit) = hex_digit(b)
+    {
+        *bytes = tail;
+        seen_digit = true;
+        overflowed |= val > (max >> 4);
+        val = ((val << 4) | u32::from(digit)) & max;
+    }
+
+    if !seen_digit {
+        emit_err!(span, "`\\x` used with no following hex digits");
+        return Escape::Error;
+    }
+    if overflowed {
+        emit_warn!(span, "hex escape sequence out of range");
+    }
+    Escape::Unit(DecodedUnit::Raw(val))
+}
+
+fn parse_ucn(esc: u8, bytes: &mut &[u8], span: Span) -> Escape {
+    let len = if esc == b'u' { 4 } else { 8 };
+    let mut val = 0u32;
+
+    for _ in 0..len {
+        let Some((digit, tail)) = bytes
+            .split_first()
+            .and_then(|(&b, tail)| Some((hex_digit(b)?, tail)))
+        else {
+            emit_err!(span, "incomplete universal character name");
+            return Escape::Error;
+        };
+        *bytes = tail;
+        val = (val << 4) | u32::from(digit);
+    }
+
+    let Some(ch) = char::from_u32(val) else {
+        emit_err!(
+            span,
+            "universal character name `\\{}{val:0len$X}` is not a valid Unicode scalar value",
+            char::from(esc),
+        );
+        return Escape::Error;
+    };
+    if val < 0xa0 && !matches!(val, 0x24 | 0x40 | 0x60) {
+        emit_err!(
+            span,
+            "universal character name `\\{}{val:0len$X}` is not allowed",
+            char::from(esc),
+        );
+        return Escape::Error;
+    }
+    Escape::Unit(DecodedUnit::Char(ch))
 }
 
 pub(crate) fn hex_digit(b: u8) -> Option<u8> {
@@ -353,6 +437,67 @@ pub(crate) fn hex_digit(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SourceInstance;
+
+    fn dummy_span() -> Span {
+        let src = SourceInstance::from_bytes("literal.c", b"x".to_vec());
+        Span::new(src, 0, 1)
+    }
+
+    fn check_char(
+        bytes: &[u8],
+        prefix: QuotedPrefix,
+        target: TargetOptions,
+        expected: Option<(u128, Size, bool)>,
+    ) {
+        let got = eval_char_literal(bytes, prefix, dummy_span(), target);
+        let expected = expected.map(|(v, sz, signed)| TargetInt::from_u128_trunc(v, sz, signed));
+        assert_eq!(got, expected, "prefix={prefix:?} bytes={bytes:?}");
+    }
+
+    #[test]
+    fn float_detection_and_int_literals() {
+        for f in ["1.0", ".5", "1e5", "1E-2", "0x1p2", "0x1.fp-4", "0X1P0"] {
+            assert!(is_float_number(f.as_bytes()), "expected float: {f}");
+        }
+        for i in ["0", "42", "0777", "0x1e", "0b101"] {
+            assert!(!is_float_number(i.as_bytes()), "expected int: {i}");
+        }
+
+        let span = dummy_span();
+        let ok_cases = [
+            ("0", 0u128, 10, false, IntRank::Int, false),
+            ("42", 42, 10, false, IntRank::Int, false),
+            ("010", 0o10, 8, false, IntRank::Int, false),
+            ("0x1fU", 0x1f, 16, true, IntRank::Int, false),
+            ("0b1010LL", 0b1010, 2, false, IntRank::LongLong, false),
+            (
+                "0x100000000000000000000000000000000",
+                0,
+                16,
+                false,
+                IntRank::Int,
+                true,
+            ),
+        ];
+        for (src, value, radix, unsigned, min_rank, overflowed) in ok_cases {
+            assert_eq!(
+                parse_int_literal(src.as_bytes(), span),
+                Some(ParsedInt {
+                    value,
+                    radix,
+                    unsigned,
+                    min_rank,
+                    overflowed,
+                }),
+                "src={src}"
+            );
+        }
+
+        for bad in ["08", "09", "0b2", "0x", "0b", "1foo", "1lL"] {
+            assert_eq!(parse_int_literal(bad.as_bytes(), span), None, "src={bad}");
+        }
+    }
 
     #[test]
     fn suffixes() {
@@ -376,6 +521,214 @@ mod tests {
         }
         for bad in ["lL", "Ll", "lll", "lul", "uu", "f"] {
             assert_eq!(parse_int_suffix(bad.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn narrow_char_literals() {
+        let linux = TargetOptions::X86_64_LINUX;
+        let arm64 = TargetOptions::AARCH64_LINUX;
+        let p = QuotedPrefix::None;
+
+        // Basic, escapes, signed vs unsigned char promotion to `int`.
+        check_char(b"a", p, linux, Some((b'a'.into(), Size::B4, true)));
+        check_char(b"\\n", p, linux, Some((b'\n'.into(), Size::B4, true)));
+        check_char(b"\\101", p, linux, Some((b'A'.into(), Size::B4, true)));
+        check_char(b"\\400", p, linux, Some((0, Size::B4, true)));
+        check_char(b"\\x141", p, linux, Some((0x41, Size::B4, true)));
+        check_char(b"\\q", p, linux, Some((b'q'.into(), Size::B4, true)));
+
+        // Sign-extension on signed-char targets vs zero-extension on unsigned-char targets.
+        check_char(b"\\xff", p, linux, Some((0xffff_ffff, Size::B4, true)));
+        check_char(b"\\xff", p, arm64, Some((0xff, Size::B4, true)));
+        check_char(b"\xff", p, linux, Some((0xffff_ffff, Size::B4, true)));
+        check_char(b"\xff", p, arm64, Some((0xff, Size::B4, true)));
+
+        // Multi-char narrow (including multi-byte UTF-8 UCN) and >int truncation.
+        check_char(b"ab", p, linux, Some((0x6162, Size::B4, true)));
+        check_char(
+            b"\\x01\\x02\\x03\\x04\\x05",
+            p,
+            linux,
+            Some((0x0203_0405, Size::B4, true)),
+        );
+        check_char(b"\\u00e9", p, linux, Some((0xc3a9, Size::B4, true)));
+
+        // Errors.
+        for bad in [b"".as_slice(), b"\\x", b"\\u123"] {
+            check_char(bad, p, linux, None);
+        }
+    }
+
+    #[test]
+    fn prefixed_char_literals() {
+        let linux = TargetOptions::X86_64_LINUX;
+        let arm64 = TargetOptions::AARCH64_LINUX;
+        let win64 = TargetOptions::X86_64_WINDOWS;
+
+        // `u8` (char8_t: B1, unsigned).
+        check_char(
+            b"a",
+            QuotedPrefix::Utf8,
+            linux,
+            Some((0x61, Size::B1, false)),
+        );
+        check_char(
+            b"\\xff",
+            QuotedPrefix::Utf8,
+            linux,
+            Some((0xff, Size::B1, false)),
+        );
+        check_char(
+            b"\\u0024",
+            QuotedPrefix::Utf8,
+            linux,
+            Some((0x24, Size::B1, false)),
+        );
+        for bad in ["é".as_bytes(), b"\\u00e9", b"ab", b"\xff", b""] {
+            check_char(bad, QuotedPrefix::Utf8, linux, None);
+        }
+
+        // `u` (char16_t: B2, unsigned).
+        check_char(
+            "é".as_bytes(),
+            QuotedPrefix::Utf16,
+            linux,
+            Some((0xe9, Size::B2, false)),
+        );
+        check_char(
+            "貓".as_bytes(),
+            QuotedPrefix::Utf16,
+            linux,
+            Some((0x8c93, Size::B2, false)),
+        );
+        check_char(
+            b"\\xd800",
+            QuotedPrefix::Utf16,
+            linux,
+            Some((0xd800, Size::B2, false)),
+        );
+        check_char(
+            b"\\xffff",
+            QuotedPrefix::Utf16,
+            linux,
+            Some((0xffff, Size::B2, false)),
+        );
+        for bad in ["😀".as_bytes(), b"\\U0001F600", b"ab", b"\xff", b""] {
+            check_char(bad, QuotedPrefix::Utf16, linux, None);
+        }
+
+        // `U` (char32_t: B4, unsigned).
+        check_char(
+            "😀".as_bytes(),
+            QuotedPrefix::Utf32,
+            linux,
+            Some((0x1f600, Size::B4, false)),
+        );
+        check_char(
+            b"\\U0001F600",
+            QuotedPrefix::Utf32,
+            linux,
+            Some((0x1f600, Size::B4, false)),
+        );
+        check_char(
+            b"\\x110000",
+            QuotedPrefix::Utf32,
+            linux,
+            Some((0x11_0000, Size::B4, false)),
+        );
+        check_char(
+            b"\\xffffffff",
+            QuotedPrefix::Utf32,
+            linux,
+            Some((0xffff_ffff, Size::B4, false)),
+        );
+        for bad in [b"ab".as_slice(), b"\xff", b""] {
+            check_char(bad, QuotedPrefix::Utf32, linux, None);
+        }
+
+        // `L` (wchar_t: target-dependent width and signedness).
+        check_char(
+            "é".as_bytes(),
+            QuotedPrefix::Wide,
+            linux,
+            Some((0xe9, Size::B4, true)),
+        );
+        check_char(
+            "😀".as_bytes(),
+            QuotedPrefix::Wide,
+            linux,
+            Some((0x1f600, Size::B4, true)),
+        );
+        check_char(
+            "\\é".as_bytes(),
+            QuotedPrefix::Wide,
+            linux,
+            Some((0xe9, Size::B4, true)),
+        );
+        check_char(
+            b"\\xffffffff",
+            QuotedPrefix::Wide,
+            linux,
+            Some((0xffff_ffff, Size::B4, true)),
+        );
+        check_char(
+            b"\\xffffffff",
+            QuotedPrefix::Wide,
+            arm64,
+            Some((0xffff_ffff, Size::B4, false)),
+        );
+        check_char(
+            "é".as_bytes(),
+            QuotedPrefix::Wide,
+            win64,
+            Some((0xe9, Size::B2, false)),
+        );
+        check_char(
+            b"\\xffff",
+            QuotedPrefix::Wide,
+            win64,
+            Some((0xffff, Size::B2, false)),
+        );
+
+        check_char("😀".as_bytes(), QuotedPrefix::Wide, win64, None);
+        check_char("\\x41é".as_bytes(), QuotedPrefix::Wide, linux, None);
+        check_char(b"\xff", QuotedPrefix::Wide, linux, None);
+        check_char(b"", QuotedPrefix::Wide, linux, None);
+        check_char(b"\\x", QuotedPrefix::Wide, linux, None);
+    }
+
+    #[test]
+    fn ucn_validation() {
+        let linux = TargetOptions::X86_64_LINUX;
+        let p = QuotedPrefix::Utf32;
+
+        // Allowed `< 0xA0` exceptions (`$`, `@`, `` ` ``) and boundary scalars.
+        for (src, val) in [
+            (b"\\u0024".as_slice(), 0x24u128),
+            (b"\\u0040", 0x40),
+            (b"\\u0060", 0x60),
+            (b"\\u00a0", 0xa0),
+            (b"\\uD7FF", 0xd7ff),
+            (b"\\uE000", 0xe000),
+            (b"\\U0010FFFF", 0x10_ffff),
+        ] {
+            check_char(src, p, linux, Some((val, Size::B4, false)));
+        }
+
+        // Disallowed `< 0xA0`, surrogates, > 0x10FFFF, and incomplete/malformed UCNs.
+        for bad in [
+            b"\\u0000".as_slice(),
+            b"\\u0041",
+            b"\\u009f",
+            b"\\uD800",
+            b"\\uDFFF",
+            b"\\U00110000",
+            b"\\u123",
+            b"\\u123g",
+            b"\\U0001F60",
+        ] {
+            check_char(bad, p, linux, None);
         }
     }
 }
