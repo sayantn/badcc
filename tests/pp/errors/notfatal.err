@@ -155,4 +155,18 @@ notfatal.c:58:11: error: newline in UTF-32 character literal
 58 | int c32 = U'a
    |           ^^^
 
-1 warning and 27 errors generated.
+notfatal.c:2:21: error: pasting `foo` and `1.é` does not give a valid preprocessing token
+2 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+notfatal.c:62:1: note: in expansion of macro `CAT`
+62 | CAT(foo, 1.é)
+   | ^^^^^^^^^^^^^
+
+notfatal.c:2:21: error: pasting `e` and `\xcc` does not give a valid preprocessing token
+2 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+notfatal.c:63:1: note: in expansion of macro `CAT`
+63 | CAT(e, ́)
+   | ^^^^^^^^
+
+1 warning and 29 errors generated.

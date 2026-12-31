@@ -999,7 +999,7 @@ fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
         (Ident(lhs), Ident(rhs)) => Ident(with_concat(lhs.as_str(), rhs.as_str(), Ident::intern)),
         (Ident(lhs), Number(rhs)) => {
             let rhs = rhs.as_str();
-            if !rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            if !rhs.chars().all(unicode_ident::is_xid_continue) {
                 return None;
             }
             Ident(with_concat(lhs.as_str(), rhs, Ident::intern))

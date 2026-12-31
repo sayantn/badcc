@@ -1,5 +1,5 @@
-use std::io;
 use std::path::Path;
+use std::{hint, io};
 
 use super::{HeaderKind, PpToken, PpTokenKind, QuotedDelim, QuotedKind, QuotedPrefix, Whitespace};
 use crate::{Edit, Ident, PpNumber, QuotedData, SourceInstance, Span};
@@ -467,7 +467,19 @@ impl Lexer {
                 let kind = self.ident();
                 return Some(self.finish_token(kind, whitespace));
             }
-            other => return Some(self.finish_token(Misc(other), whitespace)),
+            other => {
+                if !other.is_ascii() {
+                    hint::cold_path();
+                    if let Some(ch) = decode_utf8_char(&self.bytes[self.start_offset..])
+                        && unicode_ident::is_xid_start(ch)
+                    {
+                        self.offset = self.start_offset + ch.len_utf8();
+                        let kind = self.ident();
+                        return Some(self.finish_token(kind, whitespace));
+                    }
+                }
+                return Some(self.finish_token(Misc(other), whitespace));
+            }
         };
 
         Some(self.finish_token(Punct(punct), whitespace))
@@ -595,15 +607,13 @@ impl Lexer {
     fn ident(&mut self) -> PpTokenKind {
         let start = self.start_offset;
         let mut i = self.offset;
-        while let Some(&b) = self.bytes.get(i)
-            && (b.is_ascii_alphanumeric() || b == b'_')
-        {
-            i += 1;
+        while let Some(len) = xid_continue_len(&self.bytes[i..]) {
+            i += len;
         }
 
         self.offset = i;
 
-        // SAFETY: we ensured that this slice is completely ascii
+        // SAFETY: start..i consists solely of ASCII and decoded valid UTF-8 characters.
         let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..i]) };
         PpTokenKind::Ident(Ident::intern_static(s))
     }
@@ -611,18 +621,22 @@ impl Lexer {
     fn number(&mut self) -> PpTokenKind {
         let start = self.start_offset;
         let mut i = self.offset;
-        while let Some(&b) = self.bytes.get(i)
-            && (b.is_ascii_alphanumeric()
-                || matches!(b, b'_' | b'.')
+        while let Some(&b) = self.bytes.get(i) {
+            if let Some(len) = xid_continue_len(&self.bytes[i..]) {
+                i += len;
+            } else if b == b'.'
                 || (matches!(b, b'+' | b'-')
-                    && matches!(self.bytes[i - 1], b'e' | b'E' | b'p' | b'P')))
-        {
-            i += 1;
+                    && matches!(self.bytes[i - 1], b'e' | b'E' | b'p' | b'P'))
+            {
+                i += 1;
+            } else {
+                break;
+            }
         }
 
         self.offset = i;
 
-        // SAFETY: we ensured that this slice is completely ascii
+        // SAFETY: start..i consists solely of ASCII and decoded valid UTF-8 characters.
         let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..i]) };
         PpTokenKind::Number(PpNumber::intern_static(s))
     }
@@ -700,6 +714,23 @@ impl Lexer {
             }
         }
         None
+    }
+}
+
+fn decode_utf8_char(bytes: &[u8]) -> Option<char> {
+    let prefix = &bytes[..bytes.len().min(4)];
+    prefix.utf8_chunks().next()?.valid().chars().next()
+}
+
+fn xid_continue_len(bytes: &[u8]) -> Option<usize> {
+    let &b = bytes.first()?;
+    if b.is_ascii() {
+        (b.is_ascii_alphanumeric() || b == b'_').then_some(1)
+    } else {
+        hint::cold_path();
+        decode_utf8_char(bytes)
+            .filter(|&ch| unicode_ident::is_xid_continue(ch))
+            .map(char::len_utf8)
     }
 }
 
@@ -785,5 +816,42 @@ mod tests {
         let second = lex.next_token().unwrap();
         assert_eq!(second.kind, PpTokenKind::Ident(Ident::intern("int")));
         assert_eq!(second.whitespace, Whitespace::Newline);
+    }
+
+    #[test]
+    fn unicode_idents_and_pp_numbers() {
+        let toks = lex_all("α café 日本語 Lα u8β 123é caf\\\né €\n".as_bytes());
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind).collect();
+        let id = |s| PpTokenKind::Ident(Ident::intern(s));
+
+        assert_eq!(
+            kinds,
+            [
+                id("α"),
+                id("café"),
+                id("日本語"),
+                id("Lα"),
+                id("u8β"),
+                PpTokenKind::Number(PpNumber::intern("123é")),
+                id("café"),
+                // `€` (U+20AC) is not XID_Start -> 3 raw UTF-8 `Misc` bytes.
+                PpTokenKind::Misc(0xE2),
+                PpTokenKind::Misc(0x82),
+                PpTokenKind::Misc(0xAC),
+            ]
+        );
+        // `caf\\\né` = 3 + 2 (splice) + 2 (`é`) = 7 physical bytes.
+        assert_eq!(toks[6].span.len(), 7);
+
+        // Combining mark (U+0301): XID_Continue only, not XID_Start.
+        let comb = lex_all("e\u{0301} \u{0301}\n".as_bytes());
+        assert_eq!(comb[0].kind, id("e\u{0301}"));
+        assert_eq!(comb[1].kind, PpTokenKind::Misc(0xCC));
+        assert_eq!(comb[2].kind, PpTokenKind::Misc(0x81));
+
+        // Invalid UTF-8 falls back to `Misc`.
+        let bad = lex_all(b"\xff\n");
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].kind, PpTokenKind::Misc(0xFF));
     }
 }

@@ -57,3 +57,7 @@ const char *s8 = u8"unterminated
 int ok_u8;
 int c32 = U'a
 int ok_u32;
+
+// Invalid pastes involving Unicode pp-numbers and non-XID_Start code points
+CAT(foo, 1.é)
+CAT(e, ́)

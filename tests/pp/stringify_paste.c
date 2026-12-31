@@ -24,3 +24,10 @@ CAT(V, AL)
 CAT3(fo, , o)
 // Pasting `L` with a string literal forms a wide string literal
 CAT(L, "hi")
+
+// Unicode identifiers: paste + macro rescan, Ident ## Unicode pp-number, and stringify
+#define αβ 42
+#define foo123é 99
+CAT(α, β)
+CAT(foo, 123é)
+STR(café €)
