@@ -24,7 +24,7 @@ jobs:
               run: cargo fmt --all -- --check
 
             - name: Clippy
-              run: scripts/clippy.py
+              run: scripts/clippy.py -- -Dwarnings
 
             - name: Test
               run: cargo test

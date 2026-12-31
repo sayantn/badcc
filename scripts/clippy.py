@@ -69,8 +69,16 @@ ALLOW = [
     "too_many_lines",
 ]
 
-args = ["cargo", "clippy", "--all-targets", *sys.argv[1:], "--"]
+argv = sys.argv[1:]
+if "--" in argv:
+    i = argv.index("--")
+    cargo_args, rustc_args = argv[:i], argv[i + 1 :]
+else:
+    cargo_args, rustc_args = argv, []
+
+args = ["cargo", "clippy", "--all-targets", *cargo_args, "--"]
 args += [f"-Wclippy::{lint}" for lint in WARN]
 args += [f"-Aclippy::{lint}" for lint in ALLOW]
+args += rustc_args
 
 os.execvp("cargo", args)
