@@ -1,7 +1,7 @@
 use std::iter::Peekable;
 
 use super::{PpToken, PpTokenKind, QuotedDelim, QuotedKind};
-use crate::{DivError, Punct, Size, Span, Spanned, TargetInt, TargetOptions, literal};
+use crate::{DivError, Ident, Punct, Size, Span, Spanned, TargetInt, TargetOptions, literal};
 
 #[derive(Clone, Copy)]
 enum Value {
@@ -88,7 +88,9 @@ fn parse_expr(
     let span = token.span;
 
     let mut lhs = match token.kind {
-        PpTokenKind::Ident(_) => Value::new(TargetInt::zero(size, true), span),
+        PpTokenKind::Ident(ident) => {
+            Value::new(TargetInt::from_bool(ident == Ident::TRUE, size, true), span)
+        }
         PpTokenKind::Number(number) => Value::from_opt(
             eval_int_literal(number.as_str().as_bytes(), span, size),
             span,

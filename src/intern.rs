@@ -69,8 +69,8 @@ impl Ident {
     }
 
     pub fn is_keyword(self) -> bool {
-        // all 32 keywords are interned as the first entries in the interner
-        self.0.get() <= 32
+        // all keywords are interned as the first entries in the interner
+        self <= Self::WHILE
     }
 }
 
@@ -172,6 +172,7 @@ preintern! {
         ELSE     => "else",     // also a directive
         ENUM     => "enum",
         EXTERN   => "extern",
+        FALSE    => "false",
         FLOAT    => "float",
         FOR      => "for",
         GOTO     => "goto",
@@ -186,6 +187,7 @@ preintern! {
         STATIC   => "static",
         STRUCT   => "struct",
         SWITCH   => "switch",
+        TRUE     => "true",
         TYPEDEF  => "typedef",
         UNION    => "union",
         UNSIGNED => "unsigned",
