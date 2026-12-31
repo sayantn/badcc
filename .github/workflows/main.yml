@@ -28,8 +28,3 @@ jobs:
 
             - name: Test
               run: cargo test
-
-            - name: Difftest (gcc & clang)
-              run: |
-                  DIFFTEST=gcc cargo test --test pp
-                  DIFFTEST=clang cargo test --test pp

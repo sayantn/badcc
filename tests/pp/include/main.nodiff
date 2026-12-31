@@ -1,1 +1,0 @@
-clang # renders __FILE__ as "./abc.c" instead of "abc.c"

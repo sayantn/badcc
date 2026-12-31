@@ -37,6 +37,7 @@ int has_inc_macro = 1;
 // - directory path ("foo") is not a file
 // - empty header names and comment-like sequences inside header names
 #if !__has_include("abc\") \
+    && !__has_include("foo") \
     && !__has_include("a/*b.h") \
     && !__has_include(<a//b.h>)
 int has_inc_weird = 1;

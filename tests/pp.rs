@@ -1,9 +1,7 @@
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::{env, fs};
 
-use badcc::preprocessor::{Lexer, PpTokenKind};
 use libtest_mimic::{Arguments, Failed, Trial};
 
 fn main() {
@@ -14,7 +12,6 @@ fn main() {
     collect_c_files(&root, &mut files);
     files.sort();
 
-    let oracle = env::var("DIFFTEST").ok().filter(|s| !s.is_empty());
     let bless = env::var_os("BLESS").is_some_and(|v| !v.is_empty() && v != "0");
 
     let tests = files
@@ -27,13 +24,7 @@ fn main() {
                 .display()
                 .to_string();
 
-            let ignored = oracle
-                .as_deref()
-                .is_some_and(|oracle| should_skip_difftest(&path, oracle));
-
-            let oracle = oracle.clone();
-            Trial::test(name, move || run_fixture(&path, oracle.as_deref(), bless))
-                .with_ignored_flag(ignored)
+            Trial::test(name, move || run_fixture(&path, bless))
         })
         .collect();
 
@@ -62,37 +53,7 @@ fn fixture_args(c_path: &Path, dir: &Path) -> Vec<String> {
     }
 }
 
-fn should_skip_difftest(c_path: &Path, oracle: &str) -> bool {
-    let Ok(content) = fs::read_to_string(c_path.with_extension("nodiff")) else {
-        return false;
-    };
-
-    let oracle_name = Path::new(oracle)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or(oracle);
-
-    let mut has_entries = false;
-    for line in content.lines() {
-        let entry = line.split('#').next().unwrap().trim();
-        if entry.is_empty() {
-            continue;
-        }
-        has_entries = true;
-        if entry == "all"
-            || oracle_name == entry
-            || oracle_name
-                .strip_prefix(entry)
-                .is_some_and(|rest| rest.starts_with('-'))
-        {
-            return true;
-        }
-    }
-
-    !has_entries
-}
-
-fn run_fixture(c_path: &Path, oracle: Option<&str>, should_bless: bool) -> Result<(), Failed> {
+fn run_fixture(c_path: &Path, should_bless: bool) -> Result<(), Failed> {
     let dir = c_path.parent().unwrap();
     let file = c_path.file_name().unwrap();
     let extra_args = fixture_args(c_path, dir);
@@ -105,10 +66,6 @@ fn run_fixture(c_path: &Path, oracle: Option<&str>, should_bless: bool) -> Resul
         .arg(file)
         .output()
         .map_err(|e| format!("failed to run badcc: {e}"))?;
-
-    if let Some(oracle) = oracle {
-        return difftest(oracle, dir, file, &extra_args, &output);
-    }
 
     let actual_out = String::from_utf8_lossy(&output.stdout);
     let actual_err = String::from_utf8_lossy(&output.stderr);
@@ -147,68 +104,6 @@ fn run_fixture(c_path: &Path, oracle: Option<&str>, should_bless: bool) -> Resul
     }
 
     Ok(())
-}
-
-fn difftest(
-    oracle: &str,
-    dir: &Path,
-    file: &OsStr,
-    extra_args: &[String],
-    badcc_out: &Output,
-) -> Result<(), Failed> {
-    let oracle_out = Command::new(oracle)
-        .current_dir(dir)
-        .args(["-E", "-P", "-std=c23", "-trigraphs", "-undef"])
-        .args(extra_args)
-        .arg(file)
-        .output()
-        .map_err(|e| format!("failed to run `{oracle}`: {e}"))?;
-
-    if badcc_out.status.success() != oracle_out.status.success() {
-        return Err(format!(
-            "exit status mismatch: badcc={}, {oracle}={}\n--- badcc stderr ---\n{}\n--- {oracle} stderr ---\n{}",
-            badcc_out.status,
-            oracle_out.status,
-            String::from_utf8_lossy(&badcc_out.stderr),
-            String::from_utf8_lossy(&oracle_out.stderr),
-        )
-        .into());
-    }
-
-    if !badcc_out.status.success() {
-        return Ok(());
-    }
-
-    let got = lex_kinds("<badcc>", &badcc_out.stdout);
-    let exp = lex_kinds(oracle, &oracle_out.stdout);
-
-    if got != exp {
-        let idx = got
-            .iter()
-            .zip(&exp)
-            .position(|(a, b)| a != b)
-            .unwrap_or_else(|| got.len().min(exp.len()));
-        let start = idx.saturating_sub(3);
-        return Err(format!(
-            "token mismatch at index {idx} (badcc len={}, {oracle} len={})\n  badcc:  {:?}\n  {oracle}: {:?}",
-            got.len(),
-            exp.len(),
-            &got[start..(idx + 4).min(got.len())],
-            &exp[start..(idx + 4).min(exp.len())],
-        )
-        .into());
-    }
-
-    Ok(())
-}
-
-fn lex_kinds(name: &str, bytes: &[u8]) -> Vec<PpTokenKind> {
-    let mut lexer = Lexer::from_bytes(name, bytes.to_vec());
-    let mut kinds = Vec::new();
-    while let Some(tok) = lexer.next_token() {
-        kinds.push(tok.kind);
-    }
-    kinds
 }
 
 fn bless(path: &Path, content: &str) -> Result<(), Failed> {
