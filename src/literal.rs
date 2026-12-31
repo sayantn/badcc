@@ -24,8 +24,61 @@ pub(crate) fn is_float_number(number: &[u8]) -> bool {
     }
 }
 
+struct ScannedDigits<'a> {
+    value: u128,
+    rest: &'a [u8],
+    seen_digit: bool,
+    overflowed: bool,
+    bad_sep: bool,
+}
+
+fn scan_digits(mut bytes: &[u8], radix: u8, mut seen_digit: bool) -> ScannedDigits<'_> {
+    let mut value = 0u128;
+    let mut overflowed = false;
+    let mut prev_sep = false;
+
+    while let Some((&byte, tail)) = bytes.split_first() {
+        if byte == b'\'' {
+            if !seen_digit {
+                prev_sep = true;
+                break;
+            }
+            bytes = tail;
+            prev_sep = true;
+            continue;
+        }
+
+        let digit = match radix {
+            16 => hex_digit(byte),
+            10 => byte.is_ascii_digit().then(|| byte - b'0'),
+            8 => matches!(byte, b'0'..=b'7').then(|| byte - b'0'),
+            2 => matches!(byte, b'0' | b'1').then(|| byte - b'0'),
+            _ => unreachable!(),
+        };
+        let Some(digit) = digit else {
+            break;
+        };
+
+        bytes = tail;
+        seen_digit = true;
+        prev_sep = false;
+        let (mul_res, mul_ov) = value.overflowing_mul(u128::from(radix));
+        let (add_res, add_ov) = mul_res.overflowing_add(u128::from(digit));
+        value = add_res;
+        overflowed |= mul_ov | add_ov;
+    }
+
+    ScannedDigits {
+        value,
+        rest: bytes,
+        seen_digit,
+        overflowed,
+        bad_sep: prev_sep,
+    }
+}
+
 pub(crate) fn parse_int_literal(number: &[u8], span: Span) -> Option<ParsedInt> {
-    let (mut number, radix) = if let Some(rest) = number
+    let (digits, radix) = if let Some(rest) = number
         .strip_prefix(b"0x")
         .or_else(|| number.strip_prefix(b"0X"))
     {
@@ -43,30 +96,9 @@ pub(crate) fn parse_int_literal(number: &[u8], span: Span) -> Option<ParsedInt> 
         (number, 10u8)
     };
 
-    let mut value = 0u128;
-    let mut overflowed = false;
-    let mut seen_digit = radix == 8;
-    while let Some((&byte, rest)) = number.split_first() {
-        let digit = match radix {
-            16 => hex_digit(byte),
-            10 => byte.is_ascii_digit().then(|| byte - b'0'),
-            8 => matches!(byte, b'0'..=b'7').then(|| byte - b'0'),
-            2 => matches!(byte, b'0' | b'1').then(|| byte - b'0'),
-            _ => unreachable!(),
-        };
-        let Some(digit) = digit else {
-            break;
-        };
+    let d = scan_digits(digits, radix, radix == 8);
 
-        number = rest;
-        seen_digit = true;
-        let (mul_res, mul_ov) = value.overflowing_mul(u128::from(radix));
-        let (add_res, add_ov) = mul_res.overflowing_add(u128::from(digit));
-        value = add_res;
-        overflowed |= mul_ov | add_ov;
-    }
-
-    match (radix, number.first()) {
+    match (radix, d.rest.first()) {
         (8, Some(&bad @ (b'8' | b'9'))) => {
             emit_err!(
                 span,
@@ -86,23 +118,51 @@ pub(crate) fn parse_int_literal(number: &[u8], span: Span) -> Option<ParsedInt> 
         _ => {}
     }
 
-    if !seen_digit {
+    if d.bad_sep {
+        emit_err!(span, "invalid digit separator in integer constant");
+        return None;
+    }
+
+    if !d.seen_digit {
         emit_err!(span, "invalid integer constant");
         return None;
     }
 
-    let Some((unsigned, min_rank)) = parse_int_suffix(number) else {
+    let Some((unsigned, min_rank)) = parse_int_suffix(d.rest) else {
         emit_err!(span, "invalid suffix on integer constant");
         return None;
     };
 
     Some(ParsedInt {
-        value,
+        value: d.value,
         radix,
         unsigned,
         min_rank,
-        overflowed,
+        overflowed: d.overflowed,
     })
+}
+
+pub(crate) fn parse_line_number(number: &str, span: Span) -> Option<usize> {
+    let d = scan_digits(number.as_bytes(), 10, false);
+
+    if !d.seen_digit || d.bad_sep || !d.rest.is_empty() || (!d.overflowed && d.value == 0) {
+        emit_err!(span, "`{number}` after `#line` is not a positive integer");
+        return None;
+    }
+
+    let Some(val) = usize::try_from(d.value).ok().filter(|_| !d.overflowed) else {
+        emit_err!(span, "`#line` number `{number}` is out of range");
+        return None;
+    };
+
+    if number.starts_with('0') {
+        emit_warn!(
+            span,
+            "leading zero in `#line` directive is interpreted as decimal, not octal"
+        );
+    }
+
+    Some(val)
 }
 
 fn parse_int_suffix(suffix: &[u8]) -> Option<(bool, IntRank)> {
@@ -457,10 +517,31 @@ mod tests {
 
     #[test]
     fn float_detection_and_int_literals() {
-        for f in ["1.0", ".5", "1e5", "1E-2", "0x1p2", "0x1.fp-4", "0X1P0"] {
+        for f in [
+            "1.0",
+            ".5",
+            "1e5",
+            "1E-2",
+            "0x1p2",
+            "0x1.fp-4",
+            "0X1P0",
+            "1'000.5'0",
+            "1'0e+1'0",
+            "0x1'ap-1'0",
+        ] {
             assert!(is_float_number(f.as_bytes()), "expected float: {f}");
         }
-        for i in ["0", "42", "0777", "0x1e", "0b101"] {
+        for i in [
+            "0",
+            "42",
+            "0777",
+            "0x1e",
+            "0b101",
+            "1'000",
+            "0'77",
+            "0xDE'AD",
+            "0b1010'0101",
+        ] {
             assert!(!is_float_number(i.as_bytes()), "expected int: {i}");
         }
 
@@ -471,6 +552,18 @@ mod tests {
             ("010", 0o10, 8, false, IntRank::Int, false),
             ("0x1fU", 0x1f, 16, true, IntRank::Int, false),
             ("0b1010LL", 0b1010, 2, false, IntRank::LongLong, false),
+            ("1'000'000", 1_000_000, 10, false, IntRank::Int, false),
+            ("0'7", 7, 8, false, IntRank::Int, false),
+            ("0'0", 0, 8, false, IntRank::Int, false),
+            ("0xDE'ADu", 0xDEAD, 16, true, IntRank::Int, false),
+            (
+                "0b1010'0101LL",
+                0b1010_0101,
+                2,
+                false,
+                IntRank::LongLong,
+                false,
+            ),
             (
                 "0x100000000000000000000000000000000",
                 0,
@@ -494,8 +587,46 @@ mod tests {
             );
         }
 
-        for bad in ["08", "09", "0b2", "0x", "0b", "1foo", "1lL"] {
+        for bad in [
+            "08", "09", "0b2", "0x", "0b", "1foo", "1lL", "0x'1", "0b'1", "1'u", "0'LL", "0'8",
+            "0b1'2",
+        ] {
             assert_eq!(parse_int_literal(bad.as_bytes(), span), None, "src={bad}");
+        }
+    }
+
+    #[test]
+    fn line_numbers() {
+        let span = dummy_span();
+
+        for (src, expected) in [
+            ("1", 1),
+            ("42", 42),
+            ("1'000", 1_000),
+            ("1'000'000", 1_000_000),
+            ("010", 10),
+            ("0'10", 10),
+        ] {
+            assert_eq!(parse_line_number(src, span), Some(expected), "src={src}");
+        }
+
+        for bad in [
+            "0",
+            "000",
+            "0'0",
+            "0x10",
+            "0b10",
+            "100u",
+            "1'000LL",
+            "1'a",
+            "1'u",
+            "100foo",
+            "100.5",
+            "99999999999999999999999",
+            // 2^128 wraps `u128` to 0; must still reject as out of range.
+            "340282366920938463463374607431768211456",
+        ] {
+            assert_eq!(parse_line_number(bad, span), None, "src={bad}");
         }
     }
 

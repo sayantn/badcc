@@ -18,6 +18,16 @@ still in comment
 // Hexadecimal float pp-number (C99)
 double d = 0x1.fp-4;
 
+// C23 digit separators (int, float, and non-joining splits)
+int dec = 1'000'000;
+int hex = 0xDEAD'BEEF;
+int bin = 0b1010'0101;
+int oct = 0'777;
+double flt = 1'234.5'6e+1'0;
+double hflt = 0x1'a.b'cp-1'0;
+int split_exp = 0x1'e+2;
+int split_chr = 1'+'2;
+
 // --- Raw UTF-8 Identifiers (C23) ---
 
 int α = 1;

@@ -7,13 +7,12 @@ mod macros;
 mod token;
 
 use std::fmt::Write as _;
-use std::num::IntErrorKind;
 use std::path::PathBuf;
 
 use hashbrown::hash_map::Entry;
 use log::debug;
 
-use crate::{Ident, PpNumber, Punct, Span, TargetOptions};
+use crate::{Ident, PpNumber, Punct, Span, TargetOptions, literal};
 use filestream::{FileStream, TokenSource};
 use hideset::ExpToken;
 use include::IncludeCtx;
@@ -531,19 +530,8 @@ impl Preprocessor {
             );
             return;
         };
-        let line: usize = match n.as_str().parse() {
-            Ok(v @ 1..) => v,
-            Err(e) if *e.kind() == IntErrorKind::PosOverflow => {
-                emit_err!(line_tok.span, "`#line` number `{line_tok}` is out of range");
-                return;
-            }
-            _ => {
-                emit_err!(
-                    line_tok.span,
-                    "`{line_tok}` after `#line` is not a positive integer"
-                );
-                return;
-            }
+        let Some(line) = literal::parse_line_number(n.as_str(), line_tok.span) else {
+            return;
         };
 
         let file = match rest {

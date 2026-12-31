@@ -114,4 +114,18 @@ macros.c:39:1: note: in expansion of macro `CAT`
 39 | CAT(e, ́)
    | ^^^^^^^^
 
-1 warning and 16 errors generated.
+macros.c:1:21: error: pasting `foo` and `1'000` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+macros.c:40:1: note: in expansion of macro `CAT`
+40 | CAT(foo, 1'000)
+   | ^^^^^^^^^^^^^^^
+
+macros.c:1:21: error: pasting `1'e` and `+` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+macros.c:41:1: note: in expansion of macro `CAT`
+41 | CAT(1'e, +)
+   | ^^^^^^^^^^^
+
+1 warning and 18 errors generated.

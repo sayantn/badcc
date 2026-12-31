@@ -33,6 +33,17 @@ int after_multiline_comment = __LINE__;
 
 int after_line_splice = __LINE__;
 
+// C23 digit separators, leading-zero decimal warning, and no space before filename
+#line 1'000
+int after_sep_line = __LINE__;
+
+#line 010
+int after_oct_like_line = __LINE__;
+
+#line 400"compact.c"
+int compact_line = __LINE__;
+const char *compact_file = __FILE__;
+
 // --- Builtin Macros ---
 
 // `__COUNTER__` increments on each expansion; `__INCLUDE_LEVEL__` is 0 in main file

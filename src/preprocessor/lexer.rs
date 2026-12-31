@@ -606,39 +606,59 @@ impl Lexer {
 
     fn ident(&mut self) -> PpTokenKind {
         let start = self.start_offset;
+        self.scan_ident();
+
+        // SAFETY: start..self.offset consists solely of ASCII and decoded valid UTF-8 characters.
+        let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..self.offset]) };
+        PpTokenKind::Ident(Ident::intern_static(s))
+    }
+
+    fn scan_ident(&mut self) {
         let mut i = self.offset;
         while let Some(len) = xid_continue_len(&self.bytes[i..]) {
             i += len;
         }
 
         self.offset = i;
-
-        // SAFETY: start..i consists solely of ASCII and decoded valid UTF-8 characters.
-        let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..i]) };
-        PpTokenKind::Ident(Ident::intern_static(s))
     }
 
     fn number(&mut self) -> PpTokenKind {
         let start = self.start_offset;
+        self.scan_number();
+
+        // SAFETY: start..self.offset consists solely of ASCII and decoded valid UTF-8 characters.
+        let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..self.offset]) };
+        PpTokenKind::Number(PpNumber::intern_static(s))
+    }
+
+    fn scan_number(&mut self) {
         let mut i = self.offset;
         while let Some(&b) = self.bytes.get(i) {
-            if let Some(len) = xid_continue_len(&self.bytes[i..]) {
-                i += len;
-            } else if b == b'.'
-                || (matches!(b, b'+' | b'-')
-                    && matches!(self.bytes[i - 1], b'e' | b'E' | b'p' | b'P'))
-            {
-                i += 1;
-            } else {
-                break;
+            match b {
+                b'e' | b'E' | b'p' | b'P' => {
+                    i += 1;
+                    if matches!(self.bytes.get(i), Some(b'+' | b'-')) {
+                        i += 1;
+                    }
+                }
+                b'\''
+                    if self
+                        .bytes
+                        .get(i + 1)
+                        .is_some_and(|&n| n.is_ascii_alphanumeric() || n == b'_') =>
+                {
+                    i += 2;
+                }
+                b'.' => i += 1,
+                _ => {
+                    let Some(len) = xid_continue_len(&self.bytes[i..]) else {
+                        break;
+                    };
+                    i += len;
+                }
             }
         }
-
         self.offset = i;
-
-        // SAFETY: start..i consists solely of ASCII and decoded valid UTF-8 characters.
-        let s = unsafe { str::from_utf8_unchecked(&self.bytes[start..i]) };
-        PpTokenKind::Number(PpNumber::intern_static(s))
     }
 
     fn quoted(&mut self, kind: QuotedKind) -> PpTokenKind {
@@ -709,6 +729,33 @@ impl Lexer {
                         QuotedKind::CHAR
                     };
                     self.scan_quoted(kind);
+                }
+                b'0'..=b'9' => {
+                    self.offset += 1;
+                    self.scan_number();
+                }
+                b'.' if self
+                    .bytes
+                    .get(self.offset + 1)
+                    .is_some_and(u8::is_ascii_digit) =>
+                {
+                    self.offset += 2;
+                    self.scan_number();
+                }
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                    self.offset += 1;
+                    self.scan_ident();
+                }
+                other if !other.is_ascii() => {
+                    hint::cold_path();
+                    if let Some(ch) = decode_utf8_char(&self.bytes[self.offset..])
+                        && unicode_ident::is_xid_start(ch)
+                    {
+                        self.offset += ch.len_utf8();
+                        self.scan_ident();
+                    } else {
+                        self.offset += 1;
+                    }
                 }
                 _ => self.offset += 1,
             }
@@ -853,5 +900,66 @@ mod tests {
         let bad = lex_all(b"\xff\n");
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].kind, PpTokenKind::Misc(0xFF));
+    }
+
+    #[test]
+    fn digit_separators_and_inactive_skip() {
+        let num = |s| PpTokenKind::Number(PpNumber::intern(s));
+        let chr = |b: &[u8]| PpTokenKind::Quoted(QuotedKind::CHAR, QuotedData::intern(b));
+
+        // Valid C23 pp-numbers with digit separators (including `1e+'1`, which is a
+        // valid pp-number even though it fails literal parsing later).
+        let toks = lex_all(
+            b"1'000'000 0xDEAD'BEEF 0b1010'0101 0'777 .5'0 1'234.5'6e+1'0 0x1'ep+2 1e+'1\n",
+        );
+        let kinds: Vec<_> = toks.iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                num("1'000'000"),
+                num("0xDEAD'BEEF"),
+                num("0b1010'0101"),
+                num("0'777"),
+                num(".5'0"),
+                num("1'234.5'6e+1'0"),
+                num("0x1'ep+2"),
+                num("1e+'1"),
+            ]
+        );
+
+        // `'` only joins with ASCII [0-9a-zA-Z_]; `'e` does not trigger `e sign`.
+        let split = lex_all("1'e+1 0x1'e+2 1'+'2 1''2 1'é'\n".as_bytes());
+        let split_kinds: Vec<_> = split.iter().map(|t| t.kind).collect();
+        assert_eq!(
+            split_kinds,
+            [
+                num("1'e"),
+                PpTokenKind::Punct(crate::Punct::Plus),
+                num("1"),
+                num("0x1'e"),
+                PpTokenKind::Punct(crate::Punct::Plus),
+                num("2"),
+                num("1"),
+                chr(b"+"),
+                num("2"),
+                num("1"),
+                chr(b""),
+                num("2"),
+                num("1"),
+                chr("é".as_bytes()),
+            ]
+        );
+
+        // Inactive-branch skipping must not confuse digit separators or ident-adjacent
+        // char literals with unterminated quotes (both at BOL and mid-line).
+        let src = "1'000\n.5'0 u8'a' x1'a' α1'a'\n#endif\n".as_bytes();
+        let mut lex = Lexer::from_bytes("inactive.c", src.to_vec());
+        let (hash, had_err) = crate::check_errors(|| lex.skip_to_next_directive());
+        assert!(!had_err);
+        assert_eq!(hash.unwrap().line(), 3);
+        assert_eq!(
+            lex.next_in_line().unwrap().kind,
+            PpTokenKind::Ident(Ident::intern("endif"))
+        );
     }
 }

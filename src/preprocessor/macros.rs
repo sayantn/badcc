@@ -1016,7 +1016,10 @@ fn concat_tokens(lhs: PpTokenKind, rhs: PpTokenKind) -> Option<PpTokenKind> {
         }
         (Number(lhs), Punct(rhs @ (Plus | Minus))) => {
             let lhs = lhs.as_str();
-            if !lhs.ends_with(['e', 'E', 'p', 'P']) {
+            if !matches!(
+                lhs.as_bytes(),
+                [.., prev, b'e' | b'E' | b'p' | b'P'] if *prev != b'\''
+            ) {
                 return None;
             }
             Number(with_concat(lhs, rhs.as_str(), PpNumber::intern))

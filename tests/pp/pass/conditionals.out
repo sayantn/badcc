@@ -9,6 +9,7 @@ ok_arith
 ok_c23_bool_and_utf_macros
 ok_ternary_sign
 ok_ternary_assoc
+ok_digit_seps
 ok_chars_and_escapes
 ok_utf_chars
 ok_ucn_chars

@@ -6,4 +6,8 @@ directives.c:5:1: warning: #warning
 5 | #warning
   | ^^^^^^^^
 
-2 warnings generated.
+virtual.c:1002:7: warning: leading zero in `#line` directive is interpreted as decimal, not octal
+1002 | #line 010
+     |       ^^^
+
+3 warnings generated.

@@ -27,8 +27,15 @@
 
 #line
 #line 0
+#line 0'0
 #line foo
+#line 100u
+#line 0x10
+#line 1'a
+#line 1'u
+#line 1''0
 #line 99999999999999999999999
+#line 340282366920938463463374607431768211456
 #line 10 123
 #line 10 "virt.c" extra
 

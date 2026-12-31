@@ -61,20 +61,48 @@ directives.c:29:7: error: `0` after `#line` is not a positive integer
 29 | #line 0
    |       ^
 
-directives.c:30:7: error: `foo` after `#line` is not a positive integer
-30 | #line foo
+directives.c:30:7: error: `0'0` after `#line` is not a positive integer
+30 | #line 0'0
    |       ^^^
 
-directives.c:31:7: error: `#line` number `99999999999999999999999` is out of range
-31 | #line 99999999999999999999999
+directives.c:31:7: error: `foo` after `#line` is not a positive integer
+31 | #line foo
+   |       ^^^
+
+directives.c:32:7: error: `100u` after `#line` is not a positive integer
+32 | #line 100u
+   |       ^^^^
+
+directives.c:33:7: error: `0x10` after `#line` is not a positive integer
+33 | #line 0x10
+   |       ^^^^
+
+directives.c:34:7: error: `1'a` after `#line` is not a positive integer
+34 | #line 1'a
+   |       ^^^
+
+directives.c:35:7: error: `1'u` after `#line` is not a positive integer
+35 | #line 1'u
+   |       ^^^
+
+directives.c:36:8: error: `''` is not a valid filename
+36 | #line 1''0
+   |        ^^
+
+directives.c:37:7: error: `#line` number `99999999999999999999999` is out of range
+37 | #line 99999999999999999999999
    |       ^^^^^^^^^^^^^^^^^^^^^^^
 
-directives.c:32:10: error: `123` is not a valid filename
-32 | #line 10 123
+directives.c:38:7: error: `#line` number `340282366920938463463374607431768211456` is out of range
+38 | #line 340282366920938463463374607431768211456
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+directives.c:39:10: error: `123` is not a valid filename
+39 | #line 10 123
    |          ^^^
 
-directives.c:33:19: warning: extra tokens at end of `#line` directive
-33 | #line 10 "virt.c" extra
+directives.c:40:19: warning: extra tokens at end of `#line` directive
+40 | #line 10 "virt.c" extra
    |                   ^^^^^
 
 virt.c:13:1: warning: `#pragma once` in main file
@@ -129,4 +157,4 @@ virt.c:31:14: warning: extra tokens at end of `#ifndef` directive
 31 | #ifndef NOPE extra
    |              ^^^^^
 
-10 warnings and 22 errors generated.
+10 warnings and 29 errors generated.

@@ -72,6 +72,11 @@ ok_ternary_sign
 ok_ternary_assoc
 #endif
 
+// C23 digit separators in `#if`
+#if 1'000 == 1000 && 0xDE'AD == 0xDEAD && 0b1010'0101 == 0xA5 && 0'77 == 63 && 0'0 == 0 && 0x1'e+2 == 32
+ok_digit_seps
+#endif
+
 // --- Character Constants & UCNs ---
 
 // Narrow, wide, escapes, and signed/unsigned promotion
@@ -113,4 +118,8 @@ nested_dead
 #elifdef FLAG
 #elifndef NOPE
 #endif
+
+1'000
+int dead_sep = .5'0;
+char dead_adj = u8'a' + x1'b' + α1'c';
 #endif
