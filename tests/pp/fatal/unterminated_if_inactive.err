@@ -1,0 +1,5 @@
+unterminated_if_inactive.c:2:1: error: unterminated `#if`
+2 | #if 0
+  | ^^^
+
+1 error generated.

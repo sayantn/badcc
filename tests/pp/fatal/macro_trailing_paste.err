@@ -1,0 +1,5 @@
+macro_trailing_paste.c:2:18: error: `##` cannot appear at either end of a macro expansion
+2 | #define BAD(a) a ##
+  |                  ^^
+
+1 error generated.

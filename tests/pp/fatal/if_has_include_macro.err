@@ -1,0 +1,41 @@
+if_has_include_macro.c:3:17: error: empty filename in `__has_include`
+3 | #define EMPTY_Q ""
+  |                 ^^
+if_has_include_macro.c:10:19: note: in expansion of macro `EMPTY_Q`
+10 | #if __has_include(EMPTY_Q) \
+   |                   ^^^^^^^
+
+if_has_include_macro.c:4:17: error: empty filename in `__has_include`
+4 | #define EMPTY_A <>
+  |                 ^^
+if_has_include_macro.c:11:22: note: in expansion of macro `EMPTY_A`
+11 |     && __has_include(EMPTY_A) \
+   |                      ^^^^^^^
+
+if_has_include_macro.c:5:23: error: extra tokens in `__has_include`
+5 | #define EXTRA "abc.h" extra
+  |                       ^^^^^
+if_has_include_macro.c:12:22: note: in expansion of macro `EXTRA`
+12 |     && __has_include(EXTRA) \
+   |                      ^^^^^
+
+if_has_include_macro.c:13:8: error: `__has_include` expects "FILENAME" or <FILENAME>
+13 |     && __has_include(NOT_HDR) \
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+
+if_has_include_macro.c:7:22: error: missing terminating `>` character
+7 | #define UNCLOSED_ANG <abc.h
+  |                      ^
+if_has_include_macro.c:14:22: note: in expansion of macro `UNCLOSED_ANG`
+14 |     && __has_include(UNCLOSED_ANG) \
+   |                      ^^^^^^^^^^^^
+
+if_has_include_macro.c:16:10: error: expected `(` after `__has_include`, found `1`
+16 |     && H 1 \
+   |          ^
+
+if_has_include_macro.c:17:9: error: missing `)` after `__has_include`
+17 |     && H("a.h"
+   |         ^
+
+7 errors generated.

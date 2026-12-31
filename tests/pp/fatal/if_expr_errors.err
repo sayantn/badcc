@@ -1,0 +1,33 @@
+if_expr_errors.c:2:5: error: character U+00E9 cannot be represented in a single `char8_t` code unit
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |     ^^^^^
+
+if_expr_errors.c:2:14: error: character U+1F600 cannot be represented in a single `char16_t` code unit
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |             ^^^^^
+
+if_expr_errors.c:2:24: error: wide character constants may not contain multiple characters
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |                     ^^^^^
+
+if_expr_errors.c:2:32: error: UTF-8 character constants may not contain multiple characters
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |                             ^^^^^^
+
+if_expr_errors.c:2:41: error: universal character name `\u0041` is not allowed
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |                                      ^^^^^^^^
+
+if_expr_errors.c:2:52: error: universal character name `\uD800` is not a valid Unicode scalar value
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |                                                 ^^^^^^^^
+
+if_expr_errors.c:2:63: error: incomplete universal character name
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |                                                            ^^^^^^^
+
+if_expr_errors.c:2:76: error: division by zero in `#if`
+2 | #if u8'é' + u'😀' + L'ab' + u8'ab' + '\u0041' + '\uD800' + '\u123' + (1 / 0)
+  |                                                                       ~ ^ ~
+
+8 errors generated.

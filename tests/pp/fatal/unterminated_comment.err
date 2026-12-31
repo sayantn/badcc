@@ -1,0 +1,5 @@
+unterminated_comment.c:2:1: error: unterminated block comment
+2 | /* unterminated block comment
+  | ^^
+
+1 error generated.

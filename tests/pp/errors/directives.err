@@ -1,0 +1,132 @@
+directives.c:3:1: error: no macro name given in `#define` directive
+3 | #define
+  | ^^^^^^^
+
+directives.c:4:9: error: macro names must be identifiers
+4 | #define 123
+  |         ^^^
+
+directives.c:5:9: error: `defined` cannot be used as a macro name
+5 | #define defined 1
+  |         ^^^^^^^
+
+directives.c:6:9: error: redefining builtin macro `__LINE__`
+6 | #define __LINE__ 1
+  |         ^^^^^^^^
+
+directives.c:7:9: warning: missing whitespace after the macro name
+7 | #define NO_WS+1
+  |         ^^^^^
+
+directives.c:11:9: error: redefinition of macro `REDEF`
+11 | #define REDEF 2
+   |         ^^^^^
+directives.c:10:9: note: previous definition was here
+10 | #define REDEF 1
+   |         ^^^^^
+
+directives.c:15:1: error: no macro name given in `#undef` directive
+15 | #undef
+   | ^^^^^^
+
+directives.c:16:8: error: macro names must be identifiers
+16 | #undef 123
+   |        ^^^
+
+directives.c:17:8: error: `defined` cannot be used as a macro name
+17 | #undef defined
+   |        ^^^^^^^
+
+directives.c:18:8: error: undefining builtin macro `__LINE__`
+18 | #undef __LINE__
+   |        ^^^^^^^^
+
+directives.c:19:14: warning: extra tokens at end of `#undef` directive
+19 | #undef REDEF extra
+   |              ^^^^^
+
+directives.c:23:1: error: #error stop here
+23 | #error stop here
+   | ^^^^^^
+
+directives.c:24:1: error: #error
+24 | #error
+   | ^^^^^^
+
+directives.c:28:1: error: unexpected end of line after `#line`
+28 | #line
+   | ^^^^^
+
+directives.c:29:7: error: `0` after `#line` is not a positive integer
+29 | #line 0
+   |       ^
+
+directives.c:30:7: error: `foo` after `#line` is not a positive integer
+30 | #line foo
+   |       ^^^
+
+directives.c:31:7: error: `#line` number `99999999999999999999999` is out of range
+31 | #line 99999999999999999999999
+   |       ^^^^^^^^^^^^^^^^^^^^^^^
+
+directives.c:32:10: error: `123` is not a valid filename
+32 | #line 10 123
+   |          ^^^
+
+directives.c:33:19: warning: extra tokens at end of `#line` directive
+33 | #line 10 "virt.c" extra
+   |                   ^^^^^
+
+virt.c:13:1: warning: `#pragma once` in main file
+13 | #pragma once
+   | ^^^^^^^^^^^^
+
+virt.c:14:1: warning: `#pragma once` in main file
+14 | #pragma once extra
+   | ^^^^^^^^^^^^
+
+virt.c:14:14: warning: extra tokens at end of `#pragma once` directive
+14 | #pragma once extra
+   |              ^^^^^
+
+virt.c:18:1: error: invalid preprocessing directive `#bogus`
+18 | #bogus
+   | ^^^^^^
+
+virt.c:19:1: error: invalid preprocessing directive `#123`
+19 | #123
+   | ^^^^
+
+virt.c:20:1: error: `#else` without `#if`
+20 | #else
+   | ^^^^^
+
+virt.c:21:1: error: `#endif` without `#if`
+21 | #endif
+   | ^^^^^^
+
+virt.c:22:1: error: `#elifdef` without `#if`
+22 | #elifdef REDEF
+   | ^^^^^^^^
+
+virt.c:23:1: error: `#elifndef` without `#if`
+23 | #elifndef REDEF
+   | ^^^^^^^^^
+
+virt.c:27:14: warning: extra tokens at end of `#ifdef` directive
+27 | #ifdef REDEF extra
+   |              ^^^^^
+
+virt.c:28:7: warning: extra tokens at end of `#else` directive
+28 | #else extra
+   |       ^^^^^
+
+virt.c:29:8: warning: extra tokens at end of `#endif` directive
+29 | #endif extra
+   |        ^^^^^
+
+virt.c:31:14: warning: extra tokens at end of `#ifndef` directive
+31 | #ifndef NOPE extra
+   |              ^^^^^
+
+10 warnings and 22 errors generated.

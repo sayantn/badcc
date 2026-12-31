@@ -1,0 +1,5 @@
+elif_after_else.c:4:1: error: `#elif` after `#else`
+4 | #elif 1
+  | ^^^^^
+
+1 error generated.

@@ -1,0 +1,17 @@
+macro_bad_body.c:2:16: error: `##` cannot appear at either end of a macro expansion
+2 | #define BAD(x) ## #y a ## ## b #
+  |                ^^
+
+macro_bad_body.c:2:19: error: `#` is not followed by a macro parameter
+2 | #define BAD(x) ## #y a ## ## b #
+  |                   ^~
+
+macro_bad_body.c:2:27: error: `##` cannot be followed by `##`
+2 | #define BAD(x) ## #y a ## ## b #
+  |                           ^^
+
+macro_bad_body.c:2:32: error: `#` is not followed by a macro parameter
+2 | #define BAD(x) ## #y a ## ## b #
+  |                                ^
+
+4 errors generated.

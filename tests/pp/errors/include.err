@@ -1,0 +1,31 @@
+include.c:5:10: error: empty filename in `#include`
+5 | #include ""
+  |          ^^
+
+include.c:6:13: warning: extra tokens at end of `#include` directive
+6 | #include "" extra
+  |             ^^^^^
+
+include.c:6:10: error: empty filename in `#include`
+6 | #include "" extra
+  |          ^^
+
+include.c:7:10: error: empty filename in `#include`
+7 | #include <>
+  |          ^^
+
+include.c:2:17: error: empty filename in `#include`
+2 | #define EMPTY_Q ""
+  |                 ^^
+include.c:8:10: note: in expansion of macro `EMPTY_Q`
+8 | #include EMPTY_Q
+  |          ^^^^^^^
+
+include.c:3:17: error: empty filename in `#include`
+3 | #define EMPTY_A <>
+  |                 ^^
+include.c:9:10: note: in expansion of macro `EMPTY_A`
+9 | #include EMPTY_A
+  |          ^^^^^^^
+
+1 warning and 5 errors generated.

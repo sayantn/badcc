@@ -1,0 +1,5 @@
+include_bad_macro.c:3:1: error: `#include` expects "FILENAME" or <FILENAME>
+3 | #include BAD
+  | ^^^^^^^^
+
+1 error generated.

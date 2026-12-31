@@ -1,0 +1,5 @@
+macro_ellipsis_not_last.c:2:16: error: expected `)` after `...`, found `,`
+2 | #define BAD(..., x) x
+  |                ^
+
+1 error generated.

@@ -1,0 +1,5 @@
+else_after_else.c:4:1: error: `#else` after `#else`
+4 | #else
+  | ^^^^^
+
+1 error generated.

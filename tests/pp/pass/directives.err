@@ -1,0 +1,9 @@
+directives.c:4:1: warning: #warning heads up
+4 | #warning heads up
+  | ^^^^^^^^
+
+directives.c:5:1: warning: #warning
+5 | #warning
+  | ^^^^^^^^
+
+2 warnings generated.

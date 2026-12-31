@@ -1,0 +1,5 @@
+unterminated_header.c:2:10: error: missing terminating `>` character
+2 | #include <unclosed.h
+  |          ^^^^^^^^^^^
+
+1 error generated.

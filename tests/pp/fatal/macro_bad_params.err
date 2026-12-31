@@ -1,0 +1,9 @@
+macro_bad_params.c:2:13: error: `__VA_ARGS__` cannot be used as a macro parameter name
+2 | #define BAD(__VA_ARGS__, a, a) a
+  |             ^^^^^^^^^^^
+
+macro_bad_params.c:2:29: error: duplicate macro parameter `a`
+2 | #define BAD(__VA_ARGS__, a, a) a
+  |                          ~  ^
+
+2 errors generated.

@@ -1,0 +1,17 @@
+lexer.c:2:17: error: newline in string literal
+2 | const char *s = "unterminated
+  |                 ^^^^^^^^^^^^^
+
+lexer.c:5:9: error: newline in character literal
+5 | int c = 'a
+  |         ^^
+
+lexer.c:8:18: error: newline in UTF-8 string literal
+8 | const char *s8 = u8"unterminated
+  |                  ^^^^^^^^^^^^^^^
+
+lexer.c:11:11: error: newline in UTF-32 character literal
+11 | int c32 = U'a
+   |           ^^^
+
+4 errors generated.

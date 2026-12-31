@@ -1,0 +1,6 @@
+unterminated_if_header.h:2:1: error: unterminated `#if`
+2 | #if 1
+  | ^^^
+unterminated_if_header.c:3:1: note: included from here
+
+1 error generated.

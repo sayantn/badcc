@@ -1,0 +1,5 @@
+unterminated_string_eof.c:2:17: error: newline in string literal
+2 | const char *s = "unterminated at eof
+  |                 ^^^^^^^^^^^^^^^^^^^^
+
+1 error generated.

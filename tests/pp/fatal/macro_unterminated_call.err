@@ -1,0 +1,5 @@
+macro_unterminated_call.c:3:2: error: unterminated macro invocation
+3 | F(1, 2
+  |  ^
+
+1 error generated.

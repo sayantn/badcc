@@ -1,0 +1,117 @@
+macros.c:1:21: error: pasting `+` and `-` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+macros.c:13:1: note: in expansion of macro `CAT`
+13 | CAT(+, -)
+   | ^^^^^^^^^
+
+macros.c:4:14: error: stringification does not produce a valid string literal
+4 | #define S(x) #x
+  |              ^^
+macros.c:14:1: note: in expansion of macro `S`
+14 | S(\)
+   | ^^^^
+
+macros.c:15:1: error: macro `F` passed 2 arguments, but takes just 1
+15 | F(1, 2)
+   | ^^^^^^^
+macros.c:6:9: note: macro `F` defined here
+6 | #define F(x) x
+  |         ^
+
+macros.c:16:1: error: macro `PAIR` requires 2 arguments, but only 1 given
+16 | PAIR(1)
+   | ^^^^^^^
+macros.c:7:9: note: macro `PAIR` defined here
+7 | #define PAIR(a, b) a b
+  |         ^^^^
+
+macros.c:17:1: error: macro `VREQ` requires at least 2 arguments, but only 1 given
+17 | VREQ(1)
+   | ^^^^^^^
+macros.c:9:9: note: macro `VREQ` defined here
+9 | #define VREQ(a, b, ...) a b __VA_ARGS__
+  |         ^^^^
+
+macros.c:22:6: error: macro `F` passed 2 arguments, but takes just 1
+22 | XS(\ F(1, 2))
+   |      ^^^^^^^
+macros.c:6:9: note: macro `F` defined here
+6 | #define F(x) x
+  |         ^
+
+macros.c:24:6: error: macro `F` passed 2 arguments, but takes just 1
+24 | PAIR(F(1, 2), F(3, 4))
+   |      ^^^^^^^
+macros.c:6:9: note: macro `F` defined here
+6 | #define F(x) x
+  |         ^
+
+macros.c:24:15: error: macro `F` passed 2 arguments, but takes just 1
+24 | PAIR(F(1, 2), F(3, 4))
+   |               ^^^^^^^
+macros.c:6:9: note: macro `F` defined here
+6 | #define F(x) x
+  |         ^
+
+macros.c:25:5: error: macro `F` passed 2 arguments, but takes just 1
+25 | DUP(F(1, 2))
+   |     ^^^^^^^
+macros.c:6:9: note: macro `F` defined here
+6 | #define F(x) x
+  |         ^
+
+macros.c:2:25: error: pasting `+` and `-` does not give a valid preprocessing token
+2 | #define CAT3(a, b, c) a ## b ## c
+  |                       ~ ^^ ~
+macros.c:27:1: note: in expansion of macro `CAT3`
+27 | CAT3(+, -, x)
+   | ^^^^^^^^^^^^^
+
+macros.c:3:34: error: pasting `+` and `-` does not give a valid preprocessing token
+3 | #define TWO_PASTES(a, b, c, d) a ## b c ## d
+  |                                ~ ^^ ~
+macros.c:28:1: note: in expansion of macro `TWO_PASTES`
+28 | TWO_PASTES(+, -, *, /)
+   | ^^^^^^^^^^^^^^^^^^^^^^
+
+macros.c:3:41: error: pasting `*` and `/` does not give a valid preprocessing token
+3 | #define TWO_PASTES(a, b, c, d) a ## b c ## d
+  |                                       ~ ^^ ~
+macros.c:28:1: note: in expansion of macro `TWO_PASTES`
+28 | TWO_PASTES(+, -, *, /)
+   | ^^^^^^^^^^^^^^^^^^^^^^
+
+macros.c:32:20: warning: `__VA_ARGS__` can only appear in the expansion of a C99 variadic macro
+32 | #define WARN_VA(x) __VA_ARGS__
+   |                    ^^^^^^^^^^^
+
+macros.c:1:21: error: pasting `L` and `u"x"` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+macros.c:36:1: note: in expansion of macro `CAT`
+36 | CAT(L, u"x")
+   | ^^^^^^^^^^^^
+
+macros.c:1:21: error: pasting `u8` and `L'a'` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+macros.c:37:1: note: in expansion of macro `CAT`
+37 | CAT(u8, L'a')
+   | ^^^^^^^^^^^^^
+
+macros.c:1:21: error: pasting `foo` and `1.é` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+macros.c:38:1: note: in expansion of macro `CAT`
+38 | CAT(foo, 1.é)
+   | ^^^^^^^^^^^^^
+
+macros.c:1:21: error: pasting `e` and `\xcc` does not give a valid preprocessing token
+1 | #define CAT(a, b) a ## b
+  |                   ~ ^^ ~
+macros.c:39:1: note: in expansion of macro `CAT`
+39 | CAT(e, ́)
+   | ^^^^^^^^
+
+1 warning and 16 errors generated.

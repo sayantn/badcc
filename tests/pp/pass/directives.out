@@ -1,0 +1,9 @@
+int a = 100;
+const char *f = "virtual.c";
+int b = 200;
+int c = 300;
+int after_multiline_comment = 200;
+int after_line_splice = 300;
+int ctr0 = 0;
+int ctr1 = 1;
+int lvl = 0;

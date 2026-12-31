@@ -1,0 +1,5 @@
+ifdef_bad_name.c:2:8: error: macro names must be identifiers
+2 | #ifdef 123
+  |        ^^^
+
+1 error generated.

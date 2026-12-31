@@ -1,0 +1,17 @@
+if_defined_errors.c:2:13: error: expected identifier, found `123`
+2 | #if defined(123) && defined(X Y) && defined 123 && defined(X
+  |             ^^^
+
+if_defined_errors.c:2:31: error: expected `)`, found `Y`
+2 | #if defined(123) && defined(X Y) && defined 123 && defined(X
+  |                            ~  ^
+
+if_defined_errors.c:2:45: error: expected identifier or `(`, found `123`
+2 | #if defined(123) && defined(X Y) && defined 123 && defined(X
+  |                                             ^^^
+
+if_defined_errors.c:2:59: error: missing `)` after `defined`
+2 | #if defined(123) && defined(X Y) && defined 123 && defined(X
+  |                                                           ^
+
+4 errors generated.
