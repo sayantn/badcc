@@ -216,6 +216,8 @@ preintern! {
         __DATE__ => "__DATE__",
         __TIME__ => "__TIME__",
         __STDC__ => "__STDC__",
+        __STDC_UTF_16__   => "__STDC_UTF_16__",
+        __STDC_UTF_32__   => "__STDC_UTF_32__",
         __VA_ARGS__       => "__VA_ARGS__",
         __COUNTER__       => "__COUNTER__",
         __INCLUDE_LEVEL__ => "__INCLUDE_LEVEL__",

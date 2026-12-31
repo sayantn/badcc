@@ -398,7 +398,9 @@ impl MacroExpansionCtx {
             Ident::__FILE__ => Quoted(QuotedKind::STRING, span.root().file()),
             Ident::__DATE__ => Quoted(QuotedKind::STRING, self.date),
             Ident::__TIME__ => Quoted(QuotedKind::STRING, self.time),
-            Ident::__STDC__ => Number(PpNumber::ONE),
+            Ident::__STDC__ | Ident::__STDC_UTF_16__ | Ident::__STDC_UTF_32__ => {
+                Number(PpNumber::ONE)
+            }
             Ident::__COUNTER__ => {
                 let n = self.counter.get();
                 self.counter.set(n.wrapping_add(1));
@@ -517,6 +519,8 @@ pub(super) fn is_builtin(name: Ident) -> bool {
             | Ident::__DATE__
             | Ident::__TIME__
             | Ident::__STDC__
+            | Ident::__STDC_UTF_16__
+            | Ident::__STDC_UTF_32__
             | Ident::__COUNTER__
             | Ident::__INCLUDE_LEVEL__
             | Ident::__HAS_INCLUDE
